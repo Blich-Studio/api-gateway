@@ -9,8 +9,10 @@ import {
   Query,
   UseGuards,
   ParseUUIDPipe,
+  ParseEnumPipe,
   Inject,
 } from '@nestjs/common'
+import { Throttle } from '@nestjs/throttler'
 import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth } from '@nestjs/swagger'
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard'
 import { OptionalJwtAuthGuard } from '../auth/guards/optional-jwt-auth.guard'
@@ -18,12 +20,22 @@ import { RolesGuard } from '../auth/guards/roles.guard'
 import { Roles } from '../auth/decorators/roles.decorator'
 import { CurrentUser } from '../auth/decorators/current-user.decorator'
 import { CommentsService } from './comments.service'
-import { CreateCommentDto, UpdateCommentDto, CommentQueryDto } from './dto/comment.dto'
+import {
+  CreateCommentDto,
+  GuestCommentDto,
+  UpdateCommentDto,
+  CommentQueryDto,
+} from './dto/comment.dto'
 import { POSTGRES_CLIENT, type PostgresClient } from '../database/postgres.module'
 
 interface AuthUser {
   userId: string
   email: string
+}
+
+enum GuestTarget {
+  Articles = 'articles',
+  Projects = 'projects',
 }
 
 @ApiTags('comments')
@@ -49,6 +61,17 @@ export class CommentsController {
   @ApiResponse({ status: 404, description: 'Comment not found' })
   async findById(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user?: AuthUser) {
     return this.commentsService.findById(id, user?.userId)
+  }
+
+  @Post('guest/:target/:id')
+  @Throttle({ default: { limit: 8, ttl: 60_000 } })
+  async guest(
+    @Param('target', new ParseEnumPipe(GuestTarget)) target: GuestTarget,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: GuestCommentDto
+  ) {
+    await this.commentsService.createGuest(target, id, dto)
+    return { status: 'pending' }
   }
 
   @Post()

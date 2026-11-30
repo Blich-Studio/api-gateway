@@ -13,7 +13,7 @@ const BaseCommentSchema = z.object({
   id: z.string().uuid(),
   content: z.string(),
   user: CommentUserSchema,
-  userId: z.string().uuid(),
+  userId: z.string().uuid().nullable(),
   articleId: z.string().uuid().nullable(),
   projectId: z.string().uuid().nullable(),
   parentId: z.string().uuid().nullable(),
@@ -85,3 +85,10 @@ export const PaginationMetaSchema = z.object({
 
 export type CommentResponse = z.infer<typeof CommentResponseSchema>
 export type PaginationMeta = z.infer<typeof PaginationMetaSchema>
+
+export const GuestCommentSchema = z.strictObject({
+  name: z.string().trim().min(1).max(100),
+  email: z.email().trim().max(254),
+  comment: z.string().trim().min(1).max(3000),
+})
+export class GuestCommentDto extends createZodDto(GuestCommentSchema) {}

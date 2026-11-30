@@ -216,7 +216,7 @@ $$ language 'plpgsql';
 
 DROP TRIGGER IF EXISTS update_article_likes_count_trigger ON likes;
 CREATE TRIGGER update_article_likes_count_trigger
-  AFTER INSERT OR DELETE ON likes
+  AFTER INSERT ON likes
   FOR EACH ROW
   WHEN (NEW.article_id IS NOT NULL)
   EXECUTE FUNCTION update_article_likes_count();
@@ -243,7 +243,7 @@ $$ language 'plpgsql';
 
 DROP TRIGGER IF EXISTS update_project_likes_count_trigger ON likes;
 CREATE TRIGGER update_project_likes_count_trigger
-  AFTER INSERT OR DELETE ON likes
+  AFTER INSERT ON likes
   FOR EACH ROW
   WHEN (NEW.project_id IS NOT NULL)
   EXECUTE FUNCTION update_project_likes_count();
@@ -270,7 +270,7 @@ $$ language 'plpgsql';
 
 DROP TRIGGER IF EXISTS update_comment_likes_count_trigger ON likes;
 CREATE TRIGGER update_comment_likes_count_trigger
-  AFTER INSERT OR DELETE ON likes
+  AFTER INSERT ON likes
   FOR EACH ROW
-  WHEN (OLD.comment_id IS NOT NULL)
+  WHEN (NEW.comment_id IS NOT NULL)
   EXECUTE FUNCTION update_comment_likes_count();

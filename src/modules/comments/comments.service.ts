@@ -9,6 +9,7 @@ import {
 import { POSTGRES_CLIENT, type PostgresClient } from '../database/postgres.module'
 import {
   CreateCommentDto,
+  GuestCommentDto,
   UpdateCommentDto,
   CommentQueryDto,
   type CommentResponse,
@@ -18,7 +19,7 @@ import {
 interface CommentRow {
   id: string
   content: string
-  user_id: string
+  user_id: string | null
   user_display_name: string
   user_avatar_url: string | null
   article_id: string | null
@@ -33,6 +34,21 @@ interface CommentRow {
 @Injectable()
 export class CommentsService {
   constructor(@Inject(POSTGRES_CLIENT) private readonly db: PostgresClient) {}
+
+  async createGuest(
+    target: 'articles' | 'projects',
+    id: string,
+    dto: GuestCommentDto
+  ): Promise<void> {
+    const column = target === 'articles' ? 'article_id' : 'project_id'
+    const result = await this.db.query(
+      `INSERT INTO comments (content, guest_name, guest_email, ${column}, status)
+       SELECT $1, $2, $3, id, 'pending' FROM ${target} WHERE id = $4 AND status = 'published'
+       FOR SHARE`,
+      [dto.comment, dto.name, dto.email, id]
+    )
+    if (!result.rowCount) throw new NotFoundException('Content not found')
+  }
 
   /**
    * Check if user has liked a comment (used by single-comment lookups)
@@ -74,10 +90,10 @@ export class CommentsService {
     const result = await this.db.query(
       `SELECT
         c.*,
-        COALESCE(u.display_name, u.nickname, u.first_name, u.email) as user_display_name,
+        COALESCE(c.guest_name, u.display_name, u.nickname, u.first_name, 'User') as user_display_name,
         u.avatar_url as user_avatar_url
        FROM comments c
-       INNER JOIN users u ON u.id = c.user_id
+       LEFT JOIN users u ON u.id = c.user_id
        WHERE c.parent_id = ANY($1) AND ${commentVisibility('c', '$2')}
        ORDER BY c.created_at ASC`,
       [parentIds, userId ?? null]
@@ -96,7 +112,7 @@ export class CommentsService {
         id: row.id,
         content: row.content,
         user: {
-          id: row.user_id,
+          id: row.user_id ?? row.id,
           displayName: row.user_display_name,
           avatarUrl: row.user_avatar_url,
         },
@@ -124,7 +140,7 @@ export class CommentsService {
       id: row.id,
       content: row.content,
       user: {
-        id: row.user_id,
+        id: row.user_id ?? row.id,
         displayName: row.user_display_name,
         avatarUrl: row.user_avatar_url,
       },
@@ -147,10 +163,10 @@ export class CommentsService {
     const result = await this.db.query(
       `SELECT
         c.*,
-        COALESCE(u.display_name, u.nickname, u.first_name, u.email) as user_display_name,
+        COALESCE(c.guest_name, u.display_name, u.nickname, u.first_name, 'User') as user_display_name,
         u.avatar_url as user_avatar_url
        FROM comments c
-       INNER JOIN users u ON u.id = c.user_id
+       LEFT JOIN users u ON u.id = c.user_id
        WHERE c.parent_id = $1 AND ${commentVisibility('c', '$2')}
        ORDER BY c.created_at ASC`,
       [parentId, userId ?? null]
@@ -211,10 +227,10 @@ export class CommentsService {
     const result = await this.db.query(
       `SELECT
         c.*,
-        COALESCE(u.display_name, u.nickname, u.first_name, u.email) as user_display_name,
+        COALESCE(c.guest_name, u.display_name, u.nickname, u.first_name, 'User') as user_display_name,
         u.avatar_url as user_avatar_url
        FROM comments c
-       INNER JOIN users u ON u.id = c.user_id
+       LEFT JOIN users u ON u.id = c.user_id
        ${whereClause}
        ORDER BY c.created_at DESC
        LIMIT $${paramIndex++} OFFSET $${paramIndex}`,
@@ -234,7 +250,7 @@ export class CommentsService {
       id: row.id,
       content: row.content,
       user: {
-        id: row.user_id,
+        id: row.user_id ?? row.id,
         displayName: row.user_display_name,
         avatarUrl: row.user_avatar_url,
       },
@@ -270,10 +286,10 @@ export class CommentsService {
     const result = await this.db.query(
       `SELECT
         c.*,
-        COALESCE(u.display_name, u.nickname, u.first_name, u.email) as user_display_name,
+        COALESCE(c.guest_name, u.display_name, u.nickname, u.first_name, 'User') as user_display_name,
         u.avatar_url as user_avatar_url
        FROM comments c
-       INNER JOIN users u ON u.id = c.user_id
+       LEFT JOIN users u ON u.id = c.user_id
        WHERE c.id = $1 AND ${commentVisibility('c', '$2')}`,
       [id, userId ?? null]
     )
