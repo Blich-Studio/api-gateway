@@ -6,6 +6,8 @@
 
 -- Drop the broken combined trigger
 DROP TRIGGER IF EXISTS update_comment_likes_count_trigger ON likes;
+DROP TRIGGER IF EXISTS update_comment_likes_count_insert_trigger ON likes;
+DROP TRIGGER IF EXISTS update_comment_likes_count_delete_trigger ON likes;
 
 -- INSERT trigger: fires when a like is added to a comment
 DROP TRIGGER IF EXISTS update_comment_likes_count_insert_trigger ON likes;

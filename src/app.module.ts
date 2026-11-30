@@ -14,6 +14,7 @@ import { LikesModule } from './modules/likes/likes.module'
 import { UsersModule } from './modules/users/users.module'
 import { UploadsModule } from './modules/uploads/uploads.module'
 import { ActivityModule } from './modules/activity/activity.module'
+import { EditorialModule } from './modules/editorial/editorial.module'
 
 @Module({
   imports: [
@@ -36,6 +37,7 @@ import { ActivityModule } from './modules/activity/activity.module'
     UsersModule,
     UploadsModule,
     ActivityModule,
+    EditorialModule,
   ],
   controllers: [AppController],
   providers: [

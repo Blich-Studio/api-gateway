@@ -56,7 +56,10 @@ export class RolesGuard implements CanActivate {
     }
 
     // Fetch user role from database
-    const result = await this.db.query('SELECT role FROM users WHERE id = $1', [user.userId])
+    const result = await this.db.query(
+      'SELECT role FROM users WHERE id = $1 AND is_verified = true',
+      [user.userId]
+    )
 
     if (result.rows.length === 0) {
       throw new ForbiddenException('User not found')

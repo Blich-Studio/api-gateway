@@ -1,5 +1,6 @@
 import { contentVisibility } from '../../common/content/visibility'
 import {
+  BadRequestException,
   Inject,
   Injectable,
   ConflictException,
@@ -17,6 +18,16 @@ import {
   type PaginationMeta,
 } from './dto/article.dto'
 
+function handleArticleWriteError(error: unknown): never {
+  const { code, constraint } = error as { code?: string; constraint?: string }
+  if (constraint === 'articles_primary_category_required') {
+    throw new BadRequestException('Choose a primary category before publishing')
+  }
+  if (code === '23503') throw new BadRequestException('Invalid article relationship')
+  if (code === '23505') throw new ConflictException('An article with this slug already exists')
+  throw error
+}
+
 interface ArticleRow {
   id: string
   title: string
@@ -31,6 +42,7 @@ interface ArticleRow {
   featured: boolean
   likes_count: number
   views_count: number
+  category_id?: string | null
   project_id: string | null
   published_at: Date | null
   created_at: Date
@@ -195,6 +207,7 @@ export class ArticlesService {
       viewsCount: row.views_count,
       isLiked,
       readTime: this.calculateReadTime(row.content),
+      categoryId: row.category_id ?? null,
       projectId: row.project_id ?? null,
       publishedAt: row.published_at?.toISOString() ?? null,
       createdAt: row.created_at.toISOString(),
@@ -257,7 +270,8 @@ export class ArticlesService {
       paramIndex++
     }
 
-    conditions.push(contentVisibility('a', `$${paramIndex++}`))
+    const viewer = `$${paramIndex++}`
+    conditions.push(contentVisibility('a', viewer))
     params.push(userId ?? null)
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''
@@ -285,7 +299,9 @@ export class ArticlesService {
     const result = await this.db.query(
       `SELECT 
         a.*,
-        COALESCE(u.display_name, u.nickname, u.first_name, u.email) as author_display_name,
+        (SELECT p.id FROM projects p WHERE p.id = a.project_id
+          AND ${contentVisibility('p', viewer)}) as project_id,
+        COALESCE(u.display_name, u.nickname, u.first_name, 'User') as author_display_name,
         u.avatar_url as author_avatar_url
        FROM articles a
        INNER JOIN users u ON u.id = a.author_id
@@ -325,6 +341,7 @@ export class ArticlesService {
         viewsCount: r.views_count,
         isLiked: likedIds.has(r.id),
         readTime: this.calculateReadTime(r.content),
+        categoryId: r.category_id ?? null,
         projectId: r.project_id ?? null,
         publishedAt: r.published_at?.toISOString() ?? null,
         createdAt: r.created_at.toISOString(),
@@ -353,7 +370,9 @@ export class ArticlesService {
     const result = await this.db.query(
       `SELECT 
         a.*,
-        COALESCE(u.display_name, u.nickname, u.first_name, u.email) as author_display_name,
+        (SELECT p.id FROM projects p WHERE p.id = a.project_id
+          AND ${contentVisibility('p', '$2')}) as project_id,
+        COALESCE(u.display_name, u.nickname, u.first_name, 'User') as author_display_name,
         u.avatar_url as author_avatar_url
        FROM articles a
        INNER JOIN users u ON u.id = a.author_id
@@ -375,7 +394,9 @@ export class ArticlesService {
     const result = await this.db.query(
       `SELECT 
         a.*,
-        COALESCE(u.display_name, u.nickname, u.first_name, u.email) as author_display_name,
+        (SELECT p.id FROM projects p WHERE p.id = a.project_id
+          AND ${contentVisibility('p', '$2')}) as project_id,
+        COALESCE(u.display_name, u.nickname, u.first_name, 'User') as author_display_name,
         u.avatar_url as author_avatar_url
        FROM articles a
        INNER JOIN users u ON u.id = a.author_id
@@ -405,23 +426,26 @@ export class ArticlesService {
     // Set published_at if publishing
     const publishedAt = dto.status === 'published' ? new Date() : null
 
-    const result = await this.db.query(
-      `INSERT INTO articles (title, slug, perex, content, cover_image_url, author_id, status, featured, published_at, project_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+    const result = await this.db
+      .query(
+        `INSERT INTO articles (title, slug, perex, content, cover_image_url, author_id, status, featured, published_at, project_id, category_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
        RETURNING *`,
-      [
-        dto.title,
-        slug,
-        dto.perex,
-        dto.content,
-        dto.coverImageUrl ?? null,
-        authorId,
-        dto.status,
-        dto.featured,
-        publishedAt,
-        dto.projectId ?? null,
-      ]
-    )
+        [
+          dto.title,
+          slug,
+          dto.perex,
+          dto.content,
+          dto.coverImageUrl ?? null,
+          authorId,
+          dto.status,
+          dto.featured,
+          publishedAt,
+          dto.projectId ?? null,
+          dto.categoryId ?? null,
+        ]
+      )
+      .catch(handleArticleWriteError)
 
     const articleId = result.rows[0].id as string
 
@@ -509,6 +533,11 @@ export class ArticlesService {
       values.push(dto.featured)
     }
 
+    if (dto.categoryId !== undefined) {
+      updates.push(`category_id = $${paramIndex++}`)
+      values.push(dto.categoryId)
+    }
+
     if (dto.projectId !== undefined) {
       updates.push(`project_id = $${paramIndex++}`)
       values.push(dto.projectId ?? null)
@@ -516,10 +545,9 @@ export class ArticlesService {
 
     if (updates.length > 0) {
       values.push(id)
-      await this.db.query(
-        `UPDATE articles SET ${updates.join(', ')} WHERE id = $${paramIndex}`,
-        values
-      )
+      await this.db
+        .query(`UPDATE articles SET ${updates.join(', ')} WHERE id = $${paramIndex}`, values)
+        .catch(handleArticleWriteError)
     }
 
     // Handle tags update

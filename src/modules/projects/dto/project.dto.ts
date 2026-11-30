@@ -23,7 +23,17 @@ export const LinkedArticleSchema = z.object({
 export type LinkedArticle = z.infer<typeof LinkedArticleSchema>
 
 // Project types
-export const ProjectTypeEnum = z.enum(['game', 'engine', 'tool', 'animation', 'artwork', 'other'])
+export const ProjectTypeEnum = z.enum([
+  'game',
+  'engine',
+  'tool',
+  'animation',
+  'artwork',
+  'other',
+  'experiment',
+  'prototype',
+  'challenge',
+])
 export type ProjectType = z.infer<typeof ProjectTypeEnum>
 
 export const ProjectChannelEnum = z.enum(['sound', 'motion', 'play'])
