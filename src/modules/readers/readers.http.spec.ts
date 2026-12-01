@@ -1,0 +1,428 @@
+import { Controller, Get, Module, UseGuards, type INestApplication } from '@nestjs/common'
+import { APP_GUARD } from '@nestjs/core'
+import { PassportModule } from '@nestjs/passport'
+import { Test } from '@nestjs/testing'
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler'
+import { createServer, type Server } from 'node:http'
+import { type AddressInfo } from 'node:net'
+import { createLocalJWKSet, decodeJwt, exportJWK, generateKeyPair, SignJWT } from 'jose'
+import { ZodValidationPipe } from 'nestjs-zod'
+import request from 'supertest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { AppConfigModule, AppConfigService } from '../../common/config'
+import { FakeReaderDb } from '../../../test/support/fake-reader-db'
+import { AuthController } from '../auth/controllers/auth.controller'
+import { AuthService } from '../auth/services/auth.service'
+import { JwtStrategy } from '../auth/strategies/jwt.strategy'
+import { MigrationService } from '../database/migration.service'
+import { POSTGRES_CLIENT } from '../database/postgres.module'
+import { CurrentReader, type CurrentReaderPrincipal } from './current-reader.decorator'
+import { FIREBASE_KEY_SET } from './firebase-token.verifier'
+import { ReaderAuthGuard } from './reader-auth.guard'
+import { ReadersModule } from './readers.module'
+
+const PROJECT = 'blich-test-project'
+const ADMIN_ID = '550e8400-e29b-41d4-a716-446655440000'
+const EMAIL = 'ada@example.com'
+// The sign-in limit is kept per identity in memory, so every test signs in as someone new.
+let UID = 'firebase-uid-http-0'
+let identities = 0
+
+// Stands in for a later module (commenting) that requires a signed-in reader.
+@Controller('reader-only')
+class ReaderOnlyController {
+  @Get()
+  @UseGuards(ReaderAuthGuard)
+  read(@CurrentReader() reader: CurrentReaderPrincipal) {
+    return reader
+  }
+}
+
+@Module({ imports: [ReadersModule], controllers: [ReaderOnlyController] })
+class ReaderConsumerModule {}
+
+describe('Reader sign-in HTTP boundaries', () => {
+  let app: INestApplication
+  let signer: Server
+  let issuer: string
+  let platformKey: CryptoKey
+  let firebaseKey: CryptoKey
+  let signerDown = false
+  const db = new FakeReaderDb()
+  const config: Record<string, string | undefined> = {}
+
+  const http = () => request(app.getHttpServer())
+  const now = () => Math.floor(Date.now() / 1000)
+
+  function firebaseToken(overrides: Record<string, unknown> = {}, uid = UID): Promise<string> {
+    return new SignJWT({
+      name: 'Ada Reader',
+      picture: 'https://img.example/ada.png',
+      email: EMAIL,
+      email_verified: true,
+      auth_time: now() - 3,
+      firebase: { sign_in_provider: 'google.com' },
+      ...overrides,
+    })
+      .setProtectedHeader({ alg: 'RS256', kid: 'firebase-key' })
+      .setIssuer(`https://securetoken.google.com/${PROJECT}`)
+      .setAudience(PROJECT)
+      .setSubject(uid)
+      .setIssuedAt()
+      .setExpirationTime('1h')
+      .sign(firebaseKey)
+  }
+
+  function platformToken(
+    claims: Record<string, unknown>,
+    subject: string,
+    audience: string | string[],
+    expires: string | number = '5m'
+  ): Promise<string> {
+    return new SignJWT(claims)
+      .setProtectedHeader({ alg: 'RS256', kid: 'platform-key' })
+      .setSubject(subject)
+      .setIssuer(issuer)
+      .setAudience(audience)
+      .setExpirationTime(expires)
+      .sign(platformKey)
+  }
+
+  async function signIn(uid = UID) {
+    const response = await http()
+      .post('/reader-auth/exchange')
+      .send({ idToken: await firebaseToken({}, uid) })
+      .expect(200)
+    return response.body as {
+      access_token: string
+      refresh_token: string
+      reader: { id: string; displayName: string; avatarUrl: string | null; isStaff: boolean }
+    }
+  }
+
+  beforeAll(async () => {
+    const platform = await generateKeyPair('RS256')
+    const firebase = await generateKeyPair('RS256')
+    platformKey = platform.privateKey
+    firebaseKey = firebase.privateKey
+    const platformJwk = { ...(await exportJWK(platform.publicKey)), kid: 'platform-key' }
+    const firebaseJwk = { ...(await exportJWK(firebase.publicKey)), kid: 'firebase-key', alg: 'RS256' }
+
+    // A loopback jwks-service: publishes the platform key and signs what it is asked to.
+    signer = createServer((req, res) => {
+      if (req.method !== 'POST') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ keys: [platformJwk] }))
+        return
+      }
+      let raw = ''
+      req.on('data', chunk => (raw += chunk))
+      req.on('end', () => {
+        if (signerDown) {
+          res.writeHead(500, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: 'down' }))
+          return
+        }
+        const { sub, audience, ...claims } = JSON.parse(raw)
+        void platformToken(claims, sub, audience ?? 'blich-api', '15m').then(token => {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ token }))
+        })
+      })
+    })
+    await new Promise<void>(resolve => signer.listen(0, '127.0.0.1', resolve))
+    issuer = `http://127.0.0.1:${(signer.address() as AddressInfo).port}`
+    Object.assign(config, {
+      jwksUrl: issuer,
+      jwtIssuer: issuer,
+      jwtAudience: 'blich-api',
+      jwksTokenEndpoint: `${issuer}/token`,
+      jwksTokenApiKey: 'test-key',
+      firebaseProjectId: PROJECT,
+    })
+
+    const module = await Test.createTestingModule({
+      imports: [
+        AppConfigModule,
+        PassportModule,
+        ThrottlerModule.forRoot([{ ttl: 60_000, limit: 1000 }]),
+        ReaderConsumerModule,
+      ],
+      controllers: [AuthController],
+      providers: [
+        AuthService,
+        JwtStrategy,
+        { provide: APP_GUARD, useClass: ThrottlerGuard },
+        { provide: POSTGRES_CLIENT, useValue: db },
+      ],
+    })
+      .overrideProvider(AppConfigService)
+      .useValue(config)
+      .overrideProvider(POSTGRES_CLIENT)
+      .useValue(db)
+      .overrideProvider(MigrationService)
+      .useValue({})
+      .overrideProvider(FIREBASE_KEY_SET)
+      .useValue(createLocalJWKSet({ keys: [firebaseJwk] }))
+      .compile()
+    app = module.createNestApplication({ logger: false })
+    app.useGlobalPipes(new ZodValidationPipe())
+    await app.init()
+  })
+
+  afterAll(async () => {
+    await app?.close()
+    if (signer) {
+      await new Promise<void>((resolve, reject) =>
+        signer.close(error => (error ? reject(error) : resolve()))
+      )
+    }
+  })
+
+  beforeEach(() => {
+    UID = `firebase-uid-http-${++identities}`
+    db.readers = []
+    db.sessions = []
+    db.statements = []
+    db.fallback = null
+    db.failNext = null
+    signerDown = false
+    config.firebaseProjectId = PROJECT
+  })
+
+  describe('exchange', () => {
+    it('creates a reader and returns a session without any email or Firebase id', async () => {
+      const body = await signIn()
+
+      expect(Object.keys(body).sort()).toEqual(['access_token', 'reader', 'refresh_token'])
+      expect(body.reader).toEqual({
+        id: db.readers[0].id,
+        displayName: 'Ada Reader',
+        avatarUrl: 'https://img.example/ada.png',
+        isStaff: false,
+      })
+      expect(JSON.stringify(body)).not.toContain(EMAIL)
+      expect(JSON.stringify(body)).not.toContain(UID)
+      expect(JSON.stringify(db.statements)).not.toContain(EMAIL)
+    })
+
+    it('issues a reader token with audience blich-reader, role reader and no email', async () => {
+      const body = await signIn()
+      const claims = decodeJwt(body.access_token)
+      expect(claims.aud).toBe('blich-reader')
+      expect(claims.sub).toBe(body.reader.id)
+      expect(claims.role).toBe('reader')
+      expect(claims.displayName).toBe('Ada Reader')
+      expect(claims).not.toHaveProperty('email')
+    })
+
+    it.each([
+      ['an unverified email', { email_verified: false }, 403, 'READER_EMAIL_UNVERIFIED'],
+      [
+        'an unverified password account',
+        { email_verified: false, firebase: { sign_in_provider: 'password' } },
+        403,
+        'READER_EMAIL_UNVERIFIED',
+      ],
+      [
+        'a provider that is not allowed',
+        { firebase: { sign_in_provider: 'password' } },
+        403,
+        'READER_PROVIDER_NOT_ALLOWED',
+      ],
+      ['an old sign-in', { auth_time: Math.floor(Date.now() / 1000) - 3600 }, 401, 'READER_TOKEN_INVALID'],
+      ['no name', { name: undefined }, 422, 'READER_NAME_REQUIRED'],
+    ])('refuses %s and creates no reader or session', async (_label, overrides, status, code) => {
+      const response = await http()
+        .post('/reader-auth/exchange')
+        .send({ idToken: await firebaseToken(overrides) })
+        .expect(status)
+      expect(response.body).toMatchObject({ code, statusCode: status })
+      expect(Object.keys(response.body).sort()).toEqual(['code', 'message', 'statusCode'])
+      expect(db.readers).toHaveLength(0)
+      expect(db.sessions).toHaveLength(0)
+    })
+
+    it('refuses a token signed by another key, and a platform token, as READER_TOKEN_INVALID', async () => {
+      const stranger = await generateKeyPair('RS256')
+      const forged = await new SignJWT({ email: EMAIL, email_verified: true, auth_time: now() })
+        .setProtectedHeader({ alg: 'RS256', kid: 'firebase-key' })
+        .setIssuer(`https://securetoken.google.com/${PROJECT}`)
+        .setAudience(PROJECT)
+        .setSubject(UID)
+        .setExpirationTime('1h')
+        .sign(stranger.privateKey)
+      const cms = await platformToken({ email: EMAIL, role: 'admin' }, ADMIN_ID, 'blich-api')
+      for (const idToken of [forged, cms, 'garbage']) {
+        const response = await http().post('/reader-auth/exchange').send({ idToken }).expect(401)
+        expect(response.body.code).toBe('READER_TOKEN_INVALID')
+      }
+      expect(db.readers).toHaveLength(0)
+    })
+
+    it('rejects a request without a token before any work is done', async () => {
+      await http().post('/reader-auth/exchange').send({}).expect(400)
+      expect(db.statements).toHaveLength(0)
+    })
+
+    it('answers READER_SIGN_IN_UNAVAILABLE when no Firebase project is configured', async () => {
+      config.firebaseProjectId = undefined
+      const response = await http()
+        .post('/reader-auth/exchange')
+        .send({ idToken: await firebaseToken() })
+        .expect(503)
+      expect(response.body).toMatchObject({ code: 'READER_SIGN_IN_UNAVAILABLE', statusCode: 503 })
+    })
+
+    it('answers READER_SIGN_IN_UNAVAILABLE and creates no session when the token signer is down', async () => {
+      signerDown = true
+      const response = await http()
+        .post('/reader-auth/exchange')
+        .send({ idToken: await firebaseToken() })
+        .expect(503)
+      expect(response.body.code).toBe('READER_SIGN_IN_UNAVAILABLE')
+      expect(db.sessions).toHaveLength(0)
+    })
+
+    it('refuses the sixth attempt for one identity with 429 and Retry-After', async () => {
+      for (let attempt = 0; attempt < 5; attempt += 1) await signIn('limited-uid')
+      const response = await http()
+        .post('/reader-auth/exchange')
+        .send({ idToken: await firebaseToken({}, 'limited-uid') })
+        .expect(429)
+      expect(response.body).toMatchObject({ code: 'READER_SIGN_IN_RATE_LIMITED', statusCode: 429 })
+      const wait = Number(response.headers['retry-after'])
+      expect(wait).toBeGreaterThan(50)
+      expect(wait).toBeLessThanOrEqual(60)
+      await signIn('unlimited-uid')
+    })
+  })
+
+  describe('reader and CMS identities do not cross', () => {
+    it('admits a reader token on reader routes and hands the route the reader id', async () => {
+      const session = await signIn()
+      const me = await http()
+        .get('/reader-auth/me')
+        .auth(session.access_token, { type: 'bearer' })
+        .expect(200)
+      expect(me.body).toEqual(session.reader)
+      await http()
+        .get('/reader-only')
+        .auth(session.access_token, { type: 'bearer' })
+        .expect(200, { readerId: session.reader.id })
+    })
+
+    it('refuses a reader token on a CMS route', async () => {
+      const session = await signIn()
+      db.fallback = () => [{ userId: ADMIN_ID, email: 'admin@example.com', name: 'Admin', role: 'admin' }]
+      const response = await http()
+        .get('/auth/me')
+        .auth(session.access_token, { type: 'bearer' })
+        .expect(401)
+      expect(response.body.code).toBe('AUTHENTICATION_ERROR')
+    })
+
+    it('refuses a CMS admin token on reader routes, though the CMS route accepts it', async () => {
+      const admin = await platformToken(
+        { email: 'admin@example.com', role: 'admin', displayName: 'Admin' },
+        ADMIN_ID,
+        'blich-api'
+      )
+      db.fallback = () => [{ userId: ADMIN_ID, email: 'admin@example.com', name: 'Admin', role: 'admin' }]
+      await http().get('/auth/me').auth(admin, { type: 'bearer' }).expect(200)
+
+      for (const path of ['/reader-auth/me', '/reader-only']) {
+        const response = await http().get(path).auth(admin, { type: 'bearer' }).expect(401)
+        expect(response.body).toMatchObject({ code: 'READER_AUTH_REQUIRED', statusCode: 401 })
+      }
+    })
+
+    it('refuses anything that is not a current reader token as READER_AUTH_REQUIRED', async () => {
+      const session = await signIn()
+      const readerId = session.reader.id
+      const stranger = await generateKeyPair('RS256')
+      const candidates: (string | undefined)[] = [
+        undefined,
+        'malformed',
+        await firebaseToken(),
+        await platformToken({ role: 'reader' }, readerId, 'blich-reader', now() - 30),
+        await platformToken({ role: 'admin' }, readerId, 'blich-reader'),
+        await platformToken({ role: 'reader' }, readerId, ['blich-reader', 'blich-api']),
+        await platformToken({ role: 'reader' }, 'not-a-uuid', 'blich-reader'),
+        await platformToken({ role: 'reader' }, ADMIN_ID, 'blich-reader'),
+        await new SignJWT({ role: 'reader' })
+          .setProtectedHeader({ alg: 'RS256', kid: 'platform-key' })
+          .setSubject(readerId)
+          .setIssuer(issuer)
+          .setAudience('blich-reader')
+          .setExpirationTime('5m')
+          .sign(stranger.privateKey),
+        await new SignJWT({ role: 'reader' })
+          .setProtectedHeader({ alg: 'RS256', kid: 'platform-key' })
+          .setSubject(readerId)
+          .setIssuer('https://another-issuer.example')
+          .setAudience('blich-reader')
+          .setExpirationTime('5m')
+          .sign(platformKey),
+      ]
+      for (const token of candidates) {
+        const call = http().get('/reader-only')
+        if (token) call.auth(token, { type: 'bearer' })
+        const response = await call.expect(401)
+        expect(response.body.code).toBe('READER_AUTH_REQUIRED')
+      }
+    })
+
+    it('refuses a valid reader token once the reader row is gone', async () => {
+      const session = await signIn()
+      db.readers = []
+      const response = await http()
+        .get('/reader-auth/me')
+        .auth(session.access_token, { type: 'bearer' })
+        .expect(401)
+      expect(response.body.code).toBe('READER_AUTH_REQUIRED')
+    })
+
+    it('does not answer "signed out" when the database is unreachable', async () => {
+      const session = await signIn()
+      db.failNext = new Error('connection lost')
+      await http().get('/reader-only').auth(session.access_token, { type: 'bearer' }).expect(503)
+    })
+  })
+
+  describe('refresh and sign-out', () => {
+    it('rotates the session, serves a late caller once, and ends at sign-out', async () => {
+      const session = await signIn()
+      const renewed = await http()
+        .post('/reader-auth/refresh')
+        .send({ refreshToken: session.refresh_token })
+        .expect(200)
+      expect(renewed.body.refresh_token).toMatch(/^[0-9a-f]{64}$/)
+      expect(renewed.body.reader).toEqual(session.reader)
+      expect(decodeJwt(renewed.body.access_token).aud).toBe('blich-reader')
+
+      const late = await http()
+        .post('/reader-auth/refresh')
+        .send({ refreshToken: session.refresh_token })
+        .expect(200)
+      expect(late.body.refresh_token).toBeNull()
+      expect(late.body.access_token).toEqual(expect.any(String))
+
+      await http()
+        .post('/reader-auth/sign-out')
+        .send({ refreshToken: renewed.body.refresh_token })
+        .expect(200, { success: true })
+      const dead = await http()
+        .post('/reader-auth/refresh')
+        .send({ refreshToken: renewed.body.refresh_token })
+        .expect(401)
+      expect(dead.body).toMatchObject({ code: 'READER_SESSION_INVALID', statusCode: 401 })
+    })
+
+    it('answers sign-out with 200 for an unknown token and 401 for an unknown refresh', async () => {
+      await http().post('/reader-auth/sign-out').send({ refreshToken: 'unknown' }).expect(200, { success: true })
+      const response = await http().post('/reader-auth/refresh').send({ refreshToken: 'unknown' }).expect(401)
+      expect(response.body.code).toBe('READER_SESSION_INVALID')
+    })
+  })
+})

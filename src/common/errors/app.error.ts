@@ -173,6 +173,61 @@ export class RateLimitError extends AppError {
 }
 
 /**
+ * Reader sign-in errors (public website readers, not CMS accounts).
+ * Codes are a contract with the website, which maps them to reader-facing text.
+ */
+export class ReaderTokenInvalidError extends AppError {
+  constructor(message = 'Sign-in token is not valid') {
+    super('READER_TOKEN_INVALID', message, HttpStatus.UNAUTHORIZED)
+  }
+}
+
+export class ReaderEmailUnverifiedError extends AppError {
+  constructor(message = 'A verified email is required to sign in') {
+    super('READER_EMAIL_UNVERIFIED', message, HttpStatus.FORBIDDEN)
+  }
+}
+
+export class ReaderProviderNotAllowedError extends AppError {
+  constructor(message = 'This sign-in method is not available') {
+    super('READER_PROVIDER_NOT_ALLOWED', message, HttpStatus.FORBIDDEN)
+  }
+}
+
+export class ReaderNameRequiredError extends AppError {
+  constructor(message = 'A display name is required') {
+    super('READER_NAME_REQUIRED', message, HttpStatus.UNPROCESSABLE_ENTITY)
+  }
+}
+
+export class ReaderSignInRateLimitedError extends AppError {
+  constructor(
+    public readonly retryAfterSeconds: number,
+    message = 'Too many sign-in attempts'
+  ) {
+    super('READER_SIGN_IN_RATE_LIMITED', message, HttpStatus.TOO_MANY_REQUESTS)
+  }
+}
+
+export class ReaderSignInUnavailableError extends AppError {
+  constructor(message = 'Sign-in is temporarily unavailable') {
+    super('READER_SIGN_IN_UNAVAILABLE', message, HttpStatus.SERVICE_UNAVAILABLE)
+  }
+}
+
+export class ReaderSessionInvalidError extends AppError {
+  constructor(message = 'Reader session is no longer valid') {
+    super('READER_SESSION_INVALID', message, HttpStatus.UNAUTHORIZED)
+  }
+}
+
+export class ReaderAuthRequiredError extends AppError {
+  constructor(message = 'Reader sign-in is required') {
+    super('READER_AUTH_REQUIRED', message, HttpStatus.UNAUTHORIZED)
+  }
+}
+
+/**
  * Service Errors
  */
 export class ServiceError extends AppError {
