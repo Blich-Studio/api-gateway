@@ -66,6 +66,27 @@ describe('ReaderTokenIssuer', () => {
     })
   })
 
+  it('gives up after five seconds when the signer does not answer', async () => {
+    vi.useFakeTimers()
+    try {
+      fetchMock.mockImplementation(
+        (_url: string, init: { signal: AbortSignal }) =>
+          new Promise((_resolve, reject) => {
+            init.signal.addEventListener('abort', () => {
+              reject(new DOMException('The operation was aborted', 'AbortError'))
+            })
+          })
+      )
+      const outcome = expect(new ReaderTokenIssuer(config).issue(reader)).rejects.toMatchObject({
+        code: 'READER_SIGN_IN_UNAVAILABLE',
+      })
+      await vi.advanceTimersByTimeAsync(5000)
+      await outcome
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('reports a platform failure when the signer is not configured', async () => {
     const issuer = new ReaderTokenIssuer({} as AppConfigService)
     await expect(issuer.issue(reader)).rejects.toMatchObject({ code: 'READER_SIGN_IN_UNAVAILABLE' })
