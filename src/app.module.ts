@@ -15,6 +15,7 @@ import { UsersModule } from './modules/users/users.module'
 import { UploadsModule } from './modules/uploads/uploads.module'
 import { ActivityModule } from './modules/activity/activity.module'
 import { EditorialModule } from './modules/editorial/editorial.module'
+import { ReadersModule } from './modules/readers/readers.module'
 
 @Module({
   imports: [
@@ -38,6 +39,7 @@ import { EditorialModule } from './modules/editorial/editorial.module'
     UploadsModule,
     ActivityModule,
     EditorialModule,
+    ReadersModule,
   ],
   controllers: [AppController],
   providers: [

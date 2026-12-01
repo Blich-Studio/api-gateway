@@ -122,6 +122,15 @@ export class AppConfigService {
   }
 
   // ============================================
+  // Reader sign-in (Firebase)
+  // ============================================
+
+  get firebaseProjectId(): string | undefined {
+    const projectId = this.configService.get<string>('FIREBASE_PROJECT_ID')?.trim()
+    return projectId === '' ? undefined : projectId
+  }
+
+  // ============================================
   // Google Cloud Storage (GCS)
   // ============================================
 
