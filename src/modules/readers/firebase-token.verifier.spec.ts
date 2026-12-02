@@ -65,32 +65,47 @@ describe('FirebaseTokenVerifier', () => {
     verifier = new FirebaseTokenVerifier(configured(PROJECT), keySet)
   })
 
-  it('accepts a verified Google identity and carries no email onward', async () => {
+  it('accepts a verified Google identity and hands on the proven email for the staff comparison', async () => {
     const identity = await verifier.verify(await sign(googleClaims()))
     expect(identity).toEqual({
       uid: 'firebase-uid-1',
       name: 'Ada Reader',
       avatarUrl: 'https://lh3.googleusercontent.com/a/ada',
+      email: 'ada@example.com',
     })
-    expect(JSON.stringify(identity)).not.toContain('ada@example.com')
+  })
+
+  it('hands the email on as the token has it, trimmed, with its letter case kept', async () => {
+    const identity = await verifier.verify(await sign(googleClaims({ email: '  Ada@Example.COM ' })))
+    expect(identity.email).toBe('Ada@Example.COM')
+  })
+
+  it('never hands on an email that is not proven', async () => {
+    const unproven = verifier.verify(await sign(googleClaims({ email_verified: false })))
+    await expect(unproven).rejects.toMatchObject({ code: 'READER_EMAIL_UNVERIFIED' })
   })
 
   it('returns no name or avatar when the token has none, and never derives a name from the email', async () => {
     const identity = await verifier.verify(
       await sign(googleClaims({ name: '   ', picture: 'http://insecure.example/a.png' }))
     )
-    expect(identity).toEqual({ uid: 'firebase-uid-1', name: null, avatarUrl: null })
+    expect(identity).toEqual({
+      uid: 'firebase-uid-1',
+      name: null,
+      avatarUrl: null,
+      email: 'ada@example.com',
+    })
   })
 
   it('removes control, zero-width and direction characters from the name and refuses unsafe avatars', async () => {
     const cleaned = await verifier.verify(
       await sign(googleClaims({ name: 'A\u0000da\u202E Reader\u200B', picture: 'https://x.example/a\u0000b' }))
     )
-    expect(cleaned).toEqual({ uid: 'firebase-uid-1', name: 'Ada Reader', avatarUrl: null })
+    expect(cleaned).toMatchObject({ uid: 'firebase-uid-1', name: 'Ada Reader', avatarUrl: null })
     const invisible = await verifier.verify(
       await sign(googleClaims({ name: '\u200B\u200B', picture: 'https://user:pw@x.example/a.png' }))
     )
-    expect(invisible).toEqual({ uid: 'firebase-uid-1', name: null, avatarUrl: null })
+    expect(invisible).toMatchObject({ uid: 'firebase-uid-1', name: null, avatarUrl: null })
   })
 
   it('refuses a token naming several audiences, or carrying no issue time', async () => {
@@ -210,7 +225,7 @@ describe('FirebaseTokenVerifier', () => {
     await expect(verifier.verify(token)).rejects.toMatchObject({ code: 'READER_EMAIL_UNVERIFIED' })
   })
 
-  it('accepts a verified emailed-link identity, which has no name, and carries no email onward', async () => {
+  it('accepts a verified emailed-link identity, which has no name, and never makes a name of the email', async () => {
     const identity = await verifier.verify(
       await sign(
         googleClaims({
@@ -220,8 +235,12 @@ describe('FirebaseTokenVerifier', () => {
         })
       )
     )
-    expect(identity).toEqual({ uid: 'firebase-uid-1', name: null, avatarUrl: null })
-    expect(JSON.stringify(identity)).not.toContain('ada')
+    expect(identity).toEqual({
+      uid: 'firebase-uid-1',
+      name: null,
+      avatarUrl: null,
+      email: 'ada@example.com',
+    })
   })
 
   it.each([['github.com'], ['anonymous'], ['phone'], ['custom'], [undefined]])(

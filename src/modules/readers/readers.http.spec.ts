@@ -1,4 +1,4 @@
-import { Controller, Get, Module, UseGuards, type INestApplication } from '@nestjs/common'
+import { Controller, Get, Logger, Module, UseGuards, type INestApplication } from '@nestjs/common'
 import { APP_GUARD } from '@nestjs/core'
 import { PassportModule } from '@nestjs/passport'
 import { Test } from '@nestjs/testing'
@@ -8,9 +8,9 @@ import { type AddressInfo } from 'node:net'
 import { createLocalJWKSet, decodeJwt, exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { ZodValidationPipe } from 'nestjs-zod'
 import request from 'supertest'
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppConfigModule, AppConfigService } from '../../common/config'
-import { FakeReaderDb } from '../../../test/support/fake-reader-db'
+import { FakeReaderDb, type UserRecord } from '../../../test/support/fake-reader-db'
 import { AuthController } from '../auth/controllers/auth.controller'
 import { AuthService } from '../auth/services/auth.service'
 import { JwtStrategy } from '../auth/strategies/jwt.strategy'
@@ -187,6 +187,7 @@ describe('Reader sign-in HTTP boundaries', () => {
   beforeEach(() => {
     UID = `firebase-uid-http-${++identities}`
     db.readers = []
+    db.users = []
     db.sessions = []
     db.statements = []
     db.fallback = null
@@ -499,6 +500,204 @@ describe('Reader sign-in HTTP boundaries', () => {
       const session = await signIn()
       db.failNext = new Error('connection lost')
       await http().get('/reader-only').auth(session.access_token, { type: 'bearer' }).expect(503)
+    })
+  })
+
+  describe('staff recognition', () => {
+    const STAFF_ID = '11111111-1111-4111-8111-111111111111'
+    const staffAccount = (overrides: Partial<UserRecord> = {}): UserRecord => ({
+      id: STAFF_ID,
+      // The CMS holds the address in another letter case than the sign-in gives.
+      email: 'Ada@Example.COM',
+      is_verified: true,
+      role: 'admin',
+      ...overrides,
+    })
+    const me = (accessToken: string) =>
+      http().get('/reader-auth/me').auth(accessToken, { type: 'bearer' })
+    const refresh = (refreshToken: string) => http().post('/reader-auth/refresh').send({ refreshToken })
+    let logged: string[]
+
+    beforeEach(() => {
+      logged = []
+      for (const level of ['log', 'warn', 'error', 'debug', 'verbose'] as const) {
+        vi.spyOn(Logger.prototype, level).mockImplementation((...parts: unknown[]) => {
+          logged.push(parts.map(String).join(' '))
+        })
+      }
+    })
+
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+
+    it.each([['writer'], ['admin']] as const)(
+      'reports a verified %s as staff from the exchange, the refresh and me',
+      async role => {
+        db.users = [staffAccount({ role })]
+        const session = await signIn()
+        expect(session.reader.isStaff).toBe(true)
+
+        const current = await me(session.access_token).expect(200)
+        expect(current.body).toEqual({ ...session.reader, isStaff: true })
+        const renewed = await refresh(session.refresh_token).expect(200)
+        expect(renewed.body.reader).toEqual({ ...session.reader, isStaff: true })
+        const late = await refresh(session.refresh_token).expect(200)
+        expect(late.body.refresh_token).toBeNull()
+        expect(late.body.reader.isStaff).toBe(true)
+      }
+    )
+
+    it('reports staff for a reader who signs in by emailed link with the same address', async () => {
+      db.users = [staffAccount({ role: 'writer' })]
+      const idToken = await firebaseToken({
+        name: undefined,
+        picture: undefined,
+        firebase: { sign_in_provider: 'password', identities: { email: [EMAIL] } },
+      })
+      const response = await http()
+        .post('/reader-auth/exchange')
+        .send({ idToken, displayName: 'Ada Typed' })
+        .expect(200)
+      expect(response.body.reader.isStaff).toBe(true)
+    })
+
+    it.each([
+      ['no CMS account has the email', staffAccount({ email: 'someone-else@example.com' })],
+      ['the matching CMS account has the reader role', staffAccount({ role: 'reader' })],
+      ['the matching CMS account is not verified', staffAccount({ is_verified: false })],
+    ])('reports not staff and leaves the link empty when %s', async (_label, user) => {
+      db.users = [user]
+      const session = await signIn()
+      expect(session.reader.isStaff).toBe(false)
+      expect(db.readers[0].staff_user_id).toBeNull()
+      const current = await me(session.access_token).expect(200)
+      expect(current.body.isStaff).toBe(false)
+      const renewed = await refresh(session.refresh_token).expect(200)
+      expect(renewed.body.reader.isStaff).toBe(false)
+    })
+
+    it('stops reporting staff once the account is demoted, with no new sign-in', async () => {
+      const user = staffAccount()
+      db.users = [user]
+      const session = await signIn()
+      user.role = 'reader'
+
+      const current = await me(session.access_token).expect(200)
+      expect(current.body).toEqual({ ...session.reader, isStaff: false })
+      const renewed = await refresh(session.refresh_token).expect(200)
+      expect(renewed.body.reader.isStaff).toBe(false)
+      expect(db.sessions).toHaveLength(1)
+    })
+
+    it('keeps the reader signed in, as not staff, once the account is deleted', async () => {
+      db.users = [staffAccount()]
+      const session = await signIn()
+      db.deleteUser(STAFF_ID)
+
+      expect(db.readers[0].staff_user_id).toBeNull()
+      const current = await me(session.access_token).expect(200)
+      expect(current.body).toEqual({ ...session.reader, isStaff: false })
+      const renewed = await refresh(session.refresh_token).expect(200)
+      expect(renewed.body.reader.isStaff).toBe(false)
+      await http()
+        .get('/reader-only')
+        .auth(renewed.body.access_token, { type: 'bearer' })
+        .expect(200, { readerId: session.reader.id })
+    })
+
+    it('clears the link at the next sign-in once the CMS email no longer matches', async () => {
+      const user = staffAccount()
+      db.users = [user]
+      const first = await signIn()
+      user.email = 'ada.moved@example.com'
+      const second = await signIn()
+
+      expect(second.reader.id).toBe(first.reader.id)
+      expect(second.reader.isStaff).toBe(false)
+      expect(db.readers[0].staff_user_id).toBeNull()
+      const stillOpen = await me(first.access_token).expect(200)
+      expect(stillOpen.body.isStaff).toBe(false)
+    })
+
+    it('reports a reader promoted after signing in as staff only from their next sign-in', async () => {
+      const user = staffAccount({ role: 'reader' })
+      db.users = [user]
+      const before = await signIn()
+      user.role = 'writer'
+
+      const current = await me(before.access_token).expect(200)
+      expect(current.body.isStaff).toBe(false)
+      const renewed = await refresh(before.refresh_token).expect(200)
+      expect(renewed.body.reader.isStaff).toBe(false)
+
+      const after = await signIn()
+      expect(after.reader.isStaff).toBe(true)
+      const sameSession = await me(before.access_token).expect(200)
+      expect(sameSession.body.isStaff).toBe(true)
+    })
+
+    it('refuses the reader token of a staff reader on a CMS route, as for any reader', async () => {
+      db.users = [staffAccount()]
+      const session = await signIn()
+      expect(session.reader.isStaff).toBe(true)
+      // The CMS lookup would find the admin account if the token ever got that far.
+      db.fallback = () => [{ userId: STAFF_ID, email: EMAIL, name: 'Ada', role: 'admin' }]
+      const response = await http()
+        .get('/auth/me')
+        .auth(session.access_token, { type: 'bearer' })
+        .expect(401)
+      expect(response.body.code).toBe('AUTHENTICATION_ERROR')
+      expect(JSON.stringify(response.body)).not.toContain(STAFF_ID)
+    })
+
+    it('answers READER_SIGN_IN_UNAVAILABLE when the staff comparison fails, with nothing written', async () => {
+      db.users = [staffAccount()]
+      db.failNext = new Error(`could not read users for ${EMAIL}`)
+      const response = await http()
+        .post('/reader-auth/exchange')
+        .send({ idToken: await firebaseToken() })
+        .expect(503)
+      expect(response.body).toMatchObject({ code: 'READER_SIGN_IN_UNAVAILABLE', statusCode: 503 })
+      expect(JSON.stringify(response.body)).not.toContain(EMAIL)
+      expect(db.readers).toHaveLength(0)
+      expect(db.sessions).toHaveLength(0)
+    })
+
+    it('keeps the linked account id, its role and the email out of every response, token and log line', async () => {
+      db.users = [staffAccount()]
+      const session = await signIn()
+      const current = await me(session.access_token).expect(200)
+      const renewed = await refresh(session.refresh_token).expect(200)
+      const late = await refresh(session.refresh_token).expect(200)
+      const guarded = await http()
+        .get('/reader-only')
+        .auth(session.access_token, { type: 'bearer' })
+        .expect(200)
+
+      for (const body of [session, current.body, renewed.body, late.body]) {
+        const shown = 'reader' in body ? body.reader : body
+        expect(Object.keys(shown).sort()).toEqual(['avatarUrl', 'displayName', 'id', 'isStaff'])
+      }
+      const tokens = [session.access_token, renewed.body.access_token, late.body.access_token]
+      for (const token of tokens) {
+        const claims = decodeJwt(token)
+        expect(claims.aud).toBe('blich-reader')
+        expect(claims.role).toBe('reader')
+        expect(claims.sub).toBe(session.reader.id)
+        expect(Object.keys(claims).sort()).toEqual(['aud', 'displayName', 'exp', 'iss', 'role', 'sub'])
+      }
+
+      const seen = JSON.stringify({
+        responses: [session, current.body, renewed.body, late.body, guarded.body],
+        claims: tokens.map(token => decodeJwt(token)),
+        logged,
+      }).toLowerCase()
+      expect(logged.some(line => line.includes('reader_sign_in outcome=ok'))).toBe(true)
+      expect(JSON.stringify(db.statements).toLowerCase()).not.toContain(EMAIL.toLowerCase())
+      for (const secret of [STAFF_ID, EMAIL, 'admin', 'staff_user_id', 'staffuserid']) {
+        expect(seen).not.toContain(secret.toLowerCase())
+      }
     })
   })
 
