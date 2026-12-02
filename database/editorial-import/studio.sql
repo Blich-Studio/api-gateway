@@ -58,7 +58,7 @@ VALUES ('Blich Studio', 'Small games. Big curiosity.', 'We make indie games and 
     {"label":"itch.io","url":"https://blich-studio.itch.io/","description":"Find the studio’s games and experiments."},
     {"label":"YouTube","url":"https://www.youtube.com/@blichstudio.prague","description":"Videos from the studio and the work behind the games."},
     {"label":"GitHub","url":"https://github.com/Blich-Studio","description":"Code, tools, and open development."},
-    {"label":"Instagram","url":"https://instagram.com/blichstudio.prague","description":"Artwork, making-of photos, and studio moments."},
+    {"label":"Instagram","url":"https://www.instagram.com/blichstudio","description":"Artwork, making-of photos, and studio moments."},
     {"label":"TikTok","url":"https://tiktok.com/@blichstudio.prague","description":"Short videos from the workbench."},
     {"label":"X","url":"https://x.com/BlichStudio","description":"Studio updates and conversations."}
   ]', '{"description":"We make indie games and share what we learn building them."}')
