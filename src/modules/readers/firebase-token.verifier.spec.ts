@@ -1,7 +1,12 @@
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT, type JWTVerifyGetKey } from 'jose'
 import { beforeAll, describe, expect, it } from 'vitest'
 import type { AppConfigService } from '../../common/config'
-import { FirebaseTokenVerifier } from './firebase-token.verifier'
+import {
+  displayNameFrom,
+  FIREBASE_ALLOWED_PROVIDERS,
+  FirebaseTokenVerifier,
+  isDisplayNameTooLong,
+} from './firebase-token.verifier'
 
 const PROJECT = 'blich-test-project'
 const ISSUER = `https://securetoken.google.com/${PROJECT}`
@@ -205,7 +210,21 @@ describe('FirebaseTokenVerifier', () => {
     await expect(verifier.verify(token)).rejects.toMatchObject({ code: 'READER_EMAIL_UNVERIFIED' })
   })
 
-  it.each([['password'], ['github.com'], ['anonymous'], [undefined]])(
+  it('accepts a verified emailed-link identity, which has no name, and carries no email onward', async () => {
+    const identity = await verifier.verify(
+      await sign(
+        googleClaims({
+          name: undefined,
+          picture: undefined,
+          firebase: { sign_in_provider: 'password', identities: { email: ['ada@example.com'] } },
+        })
+      )
+    )
+    expect(identity).toEqual({ uid: 'firebase-uid-1', name: null, avatarUrl: null })
+    expect(JSON.stringify(identity)).not.toContain('ada')
+  })
+
+  it.each([['github.com'], ['anonymous'], ['phone'], ['custom'], [undefined]])(
     'refuses a verified identity from provider %s as READER_PROVIDER_NOT_ALLOWED',
     async provider => {
       const token = await sign(googleClaims({ firebase: { sign_in_provider: provider } }))
@@ -239,6 +258,38 @@ describe('FirebaseTokenVerifier', () => {
     const off = new FirebaseTokenVerifier(configured(undefined), neverCalled)
     await expect(off.verify(await sign(googleClaims()))).rejects.toMatchObject({
       code: 'READER_SIGN_IN_UNAVAILABLE',
+    })
+  })
+
+  it('allows exactly Google and the value Firebase reports for an emailed link', () => {
+    expect([...FIREBASE_ALLOWED_PROVIDERS]).toEqual(['google.com', 'password'])
+  })
+
+  describe('display name rule', () => {
+    it.each([
+      ['Ada', 'Ada'],
+      ['  Ada Reader  ', 'Ada Reader'],
+      ['Žofie Nováková 🦊', 'Žofie Nováková 🦊'],
+      ['<b>Ada</b> & co.', '<b>Ada</b> & co.'],
+      ['A\u0000da\u202E\u200B', 'Ada'],
+      ['x'.repeat(100), 'x'.repeat(100)],
+    ])('accepts %j', (typed, stored) => {
+      expect(displayNameFrom(typed)).toBe(stored)
+      expect(isDisplayNameTooLong(typed)).toBe(false)
+    })
+
+    it.each([[''], ['   '], ['\u200B\u202E'], ['\n\t'], [undefined], [null], [42]])(
+      'has no name in %j',
+      value => {
+        expect(displayNameFrom(value)).toBeNull()
+      }
+    )
+
+    it('counts the limit after cleaning and by character', () => {
+      expect(isDisplayNameTooLong('x'.repeat(101))).toBe(true)
+      expect(isDisplayNameTooLong(`  ${'x'.repeat(100)}\u200B\u200B  `)).toBe(false)
+      expect(isDisplayNameTooLong('🦊'.repeat(100))).toBe(false)
+      expect(isDisplayNameTooLong('🦊'.repeat(101))).toBe(true)
     })
   })
 })

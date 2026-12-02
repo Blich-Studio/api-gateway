@@ -111,6 +111,78 @@ describe('ReadersService', () => {
       ])
     })
 
+    it('creates a first-time reader without a token name under the name they typed', async () => {
+      identity = { uid: SECRET_UID, name: null, avatarUrl: null }
+      const result = await service.exchange(ID_TOKEN, '  Ada\u200B Typed\u202E  ')
+
+      expect(result.reader).toEqual({
+        id: db.readers[0].id,
+        displayName: 'Ada Typed',
+        avatarUrl: null,
+        isStaff: false,
+      })
+      expect(db.readers).toHaveLength(1)
+      expect(db.sessions).toHaveLength(1)
+      expect(signInLines()).toEqual([
+        `log: reader_sign_in outcome=ok reason=ok platform_caused=false reader_id=${db.readers[0].id}`,
+      ])
+    })
+
+    it.each([[''], ['   '], ['\u200B\u202E\u0000'], [undefined]])(
+      'refuses a typed name with nothing to show and creates nothing (%#)',
+      async typed => {
+        identity = { uid: SECRET_UID, name: null, avatarUrl: null }
+        await expect(service.exchange(ID_TOKEN, typed)).rejects.toMatchObject({
+          code: 'READER_NAME_REQUIRED',
+          status: 422,
+        })
+        expect(db.readers).toHaveLength(0)
+        expect(db.sessions).toHaveLength(0)
+      }
+    )
+
+    it('asks once: the second exchange with a name creates the reader the first one refused', async () => {
+      identity = { uid: SECRET_UID, name: null, avatarUrl: null }
+      await expect(service.exchange(ID_TOKEN)).rejects.toMatchObject({ code: 'READER_NAME_REQUIRED' })
+      const created = await service.exchange(ID_TOKEN, 'Ada Typed')
+      const again = await service.exchange(ID_TOKEN)
+
+      expect(again.reader).toEqual(created.reader)
+      expect(db.readers).toHaveLength(1)
+    })
+
+    it('ignores a typed name for a reader who already exists', async () => {
+      identity = { uid: SECRET_UID, name: null, avatarUrl: null }
+      const first = await service.exchange(ID_TOKEN, 'Ada Typed')
+      const second = await service.exchange(ID_TOKEN, 'Someone Else')
+
+      expect(second.reader.id).toBe(first.reader.id)
+      expect(second.reader.displayName).toBe('Ada Typed')
+      expect(db.readers).toHaveLength(1)
+      expect(db.readers[0].display_name).toBe('Ada Typed')
+    })
+
+    it('ignores a typed name for an existing reader who signed in with Google', async () => {
+      const first = await service.exchange(ID_TOKEN)
+      const second = await service.exchange(ID_TOKEN, 'Typed Over Google')
+      expect(second.reader.id).toBe(first.reader.id)
+      expect(db.readers[0].display_name).toBe('Ada Reader')
+    })
+
+    it('uses the token name, not the typed one, when a new reader has both', async () => {
+      const result = await service.exchange(ID_TOKEN, 'Typed Name')
+      expect(result.reader.displayName).toBe('Ada Reader')
+      expect(db.readers[0].display_name).toBe('Ada Reader')
+    })
+
+    it('never logs a typed name', async () => {
+      identity = { uid: SECRET_UID, name: null, avatarUrl: null }
+      await service.exchange(ID_TOKEN, 'Typed-Name-SECRET')
+      db.failNext = new Error('connection lost')
+      await service.exchange(ID_TOKEN, 'Typed-Name-SECRET').catch(() => undefined)
+      expect(logged.join('\n')).not.toContain('Typed-Name-SECRET')
+    })
+
     it.each([
       [new ReaderEmailUnverifiedError(), 'READER_EMAIL_UNVERIFIED'],
       [new ReaderTokenInvalidError(), 'READER_TOKEN_INVALID'],

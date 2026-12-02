@@ -9,7 +9,11 @@ import {
 } from '../../common/errors'
 import { hashToken } from '../../common/utils/crypto.util'
 import { POSTGRES_CLIENT, type PostgresClient } from '../database/postgres.module'
-import { FirebaseTokenVerifier, type VerifiedFirebaseIdentity } from './firebase-token.verifier'
+import {
+  displayNameFrom,
+  FirebaseTokenVerifier,
+  type VerifiedFirebaseIdentity,
+} from './firebase-token.verifier'
 import { ReaderTokenIssuer } from './reader-token.issuer'
 
 /** What any response may carry about a reader. Never an email or a Firebase uid. */
@@ -63,12 +67,17 @@ export class ReadersService {
     private readonly tokenIssuer: ReaderTokenIssuer
   ) {}
 
-  async exchange(idToken: string): Promise<ReaderSessionTokens> {
+  /**
+   * `typedName` is the display name a first-time reader gave when their sign-in
+   * carries none (an emailed link). It is used only to create a reader whose
+   * token has no name; it never changes an existing reader or a provider's name.
+   */
+  async exchange(idToken: string, typedName?: string): Promise<ReaderSessionTokens> {
     let readerId: string | undefined
     try {
       const identity = await this.verifier.verify(idToken)
       this.countAttempt(identity.uid)
-      const reader = await this.findOrCreateReader(identity)
+      const reader = await this.findOrCreateReader(identity, typedName)
       readerId = reader.id
       const accessToken = await this.tokenIssuer.issue(reader)
       const refreshToken = await this.createSession(reader.id)
@@ -169,7 +178,10 @@ export class ReadersService {
     }
   }
 
-  private async findOrCreateReader(identity: VerifiedFirebaseIdentity): Promise<Reader> {
+  private async findOrCreateReader(
+    identity: VerifiedFirebaseIdentity,
+    typedName?: string
+  ): Promise<Reader> {
     // A returning reader keeps their name; only the avatar follows the provider.
     const returning = await this.db.query<ReaderRow>(
       `UPDATE readers SET avatar_url = $2, last_sign_in_at = NOW()
@@ -179,7 +191,10 @@ export class ReadersService {
     )
     if (returning.rows.length > 0) return toReader(returning.rows[0])
 
-    if (!identity.name) throw new ReaderNameRequiredError()
+    // The token's name wins. A typed name is cleaned by the same rule and is
+    // never derived from anything but what the reader typed.
+    const name = identity.name ?? displayNameFrom(typedName)
+    if (!name) throw new ReaderNameRequiredError()
 
     // Two first sign-ins can race; the conflict branch keeps the name that won.
     const created = await this.db.query<ReaderRow>(
@@ -188,7 +203,7 @@ export class ReadersService {
        ON CONFLICT (firebase_uid)
        DO UPDATE SET avatar_url = EXCLUDED.avatar_url, last_sign_in_at = NOW()
        RETURNING ${READER_COLUMNS}`,
-      [identity.uid, identity.name, identity.avatarUrl]
+      [identity.uid, name, identity.avatarUrl]
     )
     return toReader(created.rows[0])
   }

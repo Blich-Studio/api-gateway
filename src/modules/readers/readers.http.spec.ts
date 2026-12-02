@@ -92,7 +92,8 @@ describe('Reader sign-in HTTP boundaries', () => {
     const response = await http()
       .post('/reader-auth/exchange')
       .send({ idToken: await firebaseToken({}, uid) })
-      .expect(200)
+    // Note: the answer is part of the failure, so a refused sign-in names its reason.
+    expect({ status: response.status, body: response.body }).toMatchObject({ status: 200 })
     return response.body as {
       access_token: string
       refresh_token: string
@@ -168,6 +169,10 @@ describe('Reader sign-in HTTP boundaries', () => {
     app = module.createNestApplication({ logger: false })
     app.useGlobalPipes(new ZodValidationPipe())
     await app.init()
+    // Note: listen on the loopback address by name. Left to supertest, the app
+    // listens on every address at a random port, and another spec's loopback
+    // server bound to 127.0.0.1 at the same port then receives these requests.
+    await app.listen(0, '127.0.0.1')
   })
 
   afterAll(async () => {
@@ -226,7 +231,7 @@ describe('Reader sign-in HTTP boundaries', () => {
       ],
       [
         'a provider that is not allowed',
-        { firebase: { sign_in_provider: 'password' } },
+        { firebase: { sign_in_provider: 'github.com' } },
         403,
         'READER_PROVIDER_NOT_ALLOWED',
       ],
@@ -241,6 +246,113 @@ describe('Reader sign-in HTTP boundaries', () => {
       expect(Object.keys(response.body).sort()).toEqual(['code', 'message', 'statusCode'])
       expect(db.readers).toHaveLength(0)
       expect(db.sessions).toHaveLength(0)
+    })
+
+    describe('emailed link and the typed display name', () => {
+      // What Firebase issues for a sign-in by emailed link: a proven email, no name, no picture.
+      const linkToken = (overrides: Record<string, unknown> = {}, uid = UID) =>
+        firebaseToken(
+          {
+            name: undefined,
+            picture: undefined,
+            firebase: { sign_in_provider: 'password', identities: { email: [EMAIL] } },
+            ...overrides,
+          },
+          uid
+        )
+      const exchange = (body: Record<string, unknown>) => http().post('/reader-auth/exchange').send(body)
+
+      it('asks a first-time reader for a name, then signs them in under the name they give', async () => {
+        const idToken = await linkToken()
+        const asked = await exchange({ idToken }).expect(422)
+        expect(asked.body).toMatchObject({ code: 'READER_NAME_REQUIRED', statusCode: 422 })
+        expect(db.readers).toHaveLength(0)
+        expect(db.sessions).toHaveLength(0)
+
+        const signedIn = await exchange({ idToken, displayName: '  Ada Typed  ' }).expect(200)
+        expect(signedIn.body.reader).toEqual({
+          id: db.readers[0].id,
+          displayName: 'Ada Typed',
+          avatarUrl: null,
+          isStaff: false,
+        })
+        expect(decodeJwt(signedIn.body.access_token).displayName).toBe('Ada Typed')
+        expect(JSON.stringify(signedIn.body)).not.toContain(EMAIL)
+        expect(JSON.stringify(signedIn.body)).not.toContain(UID)
+        expect(JSON.stringify(db.statements)).not.toContain(EMAIL)
+      })
+
+      it('does not ask a returning reader again and keeps their name, whatever is sent', async () => {
+        const first = await exchange({ idToken: await linkToken(), displayName: 'Ada Typed' }).expect(200)
+        const plain = await exchange({ idToken: await linkToken() }).expect(200)
+        const renamed = await exchange({ idToken: await linkToken(), displayName: 'Other' }).expect(200)
+
+        expect(plain.body.reader).toEqual(first.body.reader)
+        expect(renamed.body.reader).toEqual(first.body.reader)
+        expect(db.readers).toHaveLength(1)
+        expect(db.sessions).toHaveLength(3)
+      })
+
+      it('is one reader whichever method came first, as long as Firebase reports one identity', async () => {
+        const google = await signIn()
+        const byLink = await exchange({ idToken: await linkToken(), displayName: 'Typed' }).expect(200)
+        expect(byLink.body.reader.id).toBe(google.reader.id)
+        expect(byLink.body.reader.displayName).toBe('Ada Reader')
+
+        const other = 'firebase-uid-link-first'
+        const linkFirst = await exchange({
+          idToken: await linkToken({}, other),
+          displayName: 'Link First',
+        }).expect(200)
+        const thenGoogle = await signIn(other)
+        expect(thenGoogle.reader.id).toBe(linkFirst.body.reader.id)
+        expect(thenGoogle.reader.displayName).toBe('Link First')
+        expect(db.readers).toHaveLength(2)
+      })
+
+      it('keeps the Google name when a new reader also sends one', async () => {
+        const response = await exchange({ idToken: await firebaseToken(), displayName: 'Typed' }).expect(200)
+        expect(response.body.reader.displayName).toBe('Ada Reader')
+      })
+
+      it.each([[''], ['   '], ['\u200B\u202E']])(
+        'refuses a name with nothing to show as READER_NAME_REQUIRED (%#)',
+        async displayName => {
+          const response = await exchange({ idToken: await linkToken(), displayName }).expect(422)
+          expect(response.body.code).toBe('READER_NAME_REQUIRED')
+          expect(db.readers).toHaveLength(0)
+        }
+      )
+
+      it.each([
+        ['over 100 characters', 'x'.repeat(101)],
+        ['over the raw limit', '\u200B'.repeat(401)],
+        ['not a string', 42],
+      ])('rejects a name that is %s with 400 before any work is done', async (_label, displayName) => {
+        const response = await exchange({ idToken: await linkToken(), displayName }).expect(400)
+        expect(JSON.stringify(response.body)).not.toContain(EMAIL)
+        expect(db.statements).toHaveLength(0)
+      })
+
+      it('accepts a name of exactly 100 characters, counted after cleaning', async () => {
+        const displayName = ` ${'🦊'.repeat(100)}\u200B `
+        const response = await exchange({ idToken: await linkToken(), displayName }).expect(200)
+        expect(response.body.reader.displayName).toBe('🦊'.repeat(100))
+      })
+
+      it('refuses the link once the name prompt has outlasted the sign-in window, creating nothing', async () => {
+        const idToken = await linkToken({ auth_time: now() - 11 * 60 - 5 })
+        const response = await exchange({ idToken, displayName: 'Too Late' }).expect(401)
+        expect(response.body.code).toBe('READER_TOKEN_INVALID')
+        expect(db.readers).toHaveLength(0)
+      })
+
+      it('still refuses an emailed-link or password identity whose email is not proven', async () => {
+        const idToken = await linkToken({ email_verified: false })
+        const response = await exchange({ idToken, displayName: 'Ada' }).expect(403)
+        expect(response.body.code).toBe('READER_EMAIL_UNVERIFIED')
+        expect(db.readers).toHaveLength(0)
+      })
     })
 
     it('refuses a token signed by another key, and a platform token, as READER_TOKEN_INVALID', async () => {
@@ -417,6 +529,34 @@ describe('Reader sign-in HTTP boundaries', () => {
         .send({ refreshToken: renewed.body.refresh_token })
         .expect(401)
       expect(dead.body).toMatchObject({ code: 'READER_SESSION_INVALID', statusCode: 401 })
+    })
+
+    it('keeps a reader signed in on two devices, and sign-out on one leaves the other', async () => {
+      const deviceA = await signIn()
+      const deviceB = await signIn()
+      expect(deviceB.reader).toEqual(deviceA.reader)
+      expect(db.readers).toHaveLength(1)
+      expect(db.sessions).toHaveLength(2)
+
+      const refresh = (refreshToken: string) => http().post('/reader-auth/refresh').send({ refreshToken })
+      const renewedA = await refresh(deviceA.refresh_token).expect(200)
+      const renewedB = await refresh(deviceB.refresh_token).expect(200)
+      expect(renewedA.body.reader.id).toBe(deviceA.reader.id)
+      expect(renewedB.body.reader.id).toBe(deviceA.reader.id)
+
+      await http()
+        .post('/reader-auth/sign-out')
+        .send({ refreshToken: renewedB.body.refresh_token })
+        .expect(200, { success: true })
+      expect(db.sessions).toHaveLength(1)
+
+      await refresh(renewedB.body.refresh_token).expect(401)
+      const stillA = await refresh(renewedA.body.refresh_token).expect(200)
+      expect(stillA.body.reader.id).toBe(deviceA.reader.id)
+      await http()
+        .get('/reader-auth/me')
+        .auth(stillA.body.access_token, { type: 'bearer' })
+        .expect(200)
     })
 
     it('answers sign-out with 200 for an unknown token and 401 for an unknown refresh', async () => {

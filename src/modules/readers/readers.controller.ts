@@ -19,6 +19,10 @@ export class ReadersController {
   @HttpCode(200)
   @ApiOperation({ summary: 'Exchange a Firebase ID token for a reader session' })
   @ApiResponse({ status: 200, description: 'Reader session created' })
+  @ApiResponse({
+    status: 400,
+    description: 'Malformed request, or a display name over 100 characters',
+  })
   @ApiResponse({ status: 401, description: 'READER_TOKEN_INVALID' })
   @ApiResponse({
     status: 403,
@@ -32,7 +36,7 @@ export class ReadersController {
     @Res({ passthrough: true }) response: Response
   ): Promise<ReaderSessionTokens> {
     try {
-      return await this.readersService.exchange(dto.idToken)
+      return await this.readersService.exchange(dto.idToken, dto.displayName)
     } catch (error) {
       if (error instanceof ReaderSignInRateLimitedError) {
         response.setHeader('Retry-After', String(error.retryAfterSeconds))
