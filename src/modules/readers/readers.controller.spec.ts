@@ -22,3 +22,16 @@ describe('ReadersController me', () => {
     )
   })
 })
+
+describe('ReadersController exchange', () => {
+  it('hands the service the token and the typed display name, and nothing else', async () => {
+    const exchange = vi.fn().mockResolvedValue({ access_token: 'a', refresh_token: 'r', reader: {} })
+    const controller = new ReadersController({ exchange } as unknown as ReadersService)
+    await controller.exchange({ idToken: 'token', displayName: 'Ada' } as never, {} as never)
+    await controller.exchange({ idToken: 'token' } as never, {} as never)
+    expect(exchange.mock.calls).toEqual([
+      ['token', 'Ada'],
+      ['token', undefined],
+    ])
+  })
+})

@@ -15,12 +15,20 @@ export const FIREBASE_KEY_SET = 'FIREBASE_KEY_SET'
 export const FIREBASE_JWKS_URL =
   'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com'
 
-export const FIREBASE_ALLOWED_PROVIDERS: readonly string[] = ['google.com']
+// Note: `password` is the value Firebase is expected to report for a sign-in by
+// emailed link; it is confirmed from a real token in the local run of the
+// emailed-link story. A password account reports the same value, so the
+// verified-email check above the provider check stays the control: an account
+// whose email was never proven is refused before this list is read.
+export const FIREBASE_ALLOWED_PROVIDERS: readonly string[] = ['google.com', 'password']
 export const FIREBASE_AUTH_MAX_AGE_SECONDS = 10 * 60
 export const FIREBASE_CLOCK_TOLERANCE_SECONDS = 60
 
 const FIREBASE_UID_MAX_LENGTH = 128
-const DISPLAY_NAME_MAX_LENGTH = 100
+/** The guest name limit: 1 to 100 characters once cleaned. */
+export const DISPLAY_NAME_MAX_LENGTH = 100
+/** How long a typed name may be before cleaning; invisible characters are removed first. */
+export const DISPLAY_NAME_MAX_RAW_LENGTH = 400
 const AVATAR_URL_MAX_LENGTH = 2048
 
 /**
@@ -134,7 +142,12 @@ export class FirebaseTokenVerifier {
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\u2028\u2029]/gu
 const UNSAFE_IN_URL = /[\p{Cc}\p{Cf}\s]/u
 
-function displayNameFrom(value: unknown): string | null {
+/**
+ * The one rule for a reader's display name, whether it comes from the token or
+ * was typed by the reader: unprintable characters removed, trimmed, at most 100
+ * characters. Returns null when nothing is left.
+ */
+export function displayNameFrom(value: unknown): string | null {
   if (typeof value !== 'string') return null
   // Cut by code point, so a character is never split at the limit.
   const name = Array.from(value.replace(UNPRINTABLE, '').trim())
@@ -142,6 +155,11 @@ function displayNameFrom(value: unknown): string | null {
     .join('')
     .trim()
   return name.length > 0 ? name : null
+}
+
+/** True when a typed name is still over the limit once cleaned. It is refused, never cut. */
+export function isDisplayNameTooLong(value: string): boolean {
+  return Array.from(value.replace(UNPRINTABLE, '').trim()).length > DISPLAY_NAME_MAX_LENGTH
 }
 
 function avatarUrlFrom(value: unknown): string | null {
