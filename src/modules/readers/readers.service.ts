@@ -43,6 +43,7 @@ interface ReaderRow extends Record<string, unknown> {
   id: string
   display_name: string
   avatar_url: string | null
+  is_staff: boolean
 }
 
 interface SessionRow extends ReaderRow {
@@ -52,7 +53,25 @@ interface SessionRow extends ReaderRow {
   in_grace: boolean
 }
 
-const READER_COLUMNS = 'id, display_name, avatar_url'
+// Every read of a reader works out the staff answer again, from the link and the
+// linked CMS account as it is now: demoting, unverifying or deleting that account
+// takes effect on the next read. Note: only the boolean leaves the query; the
+// link, the account's id, role and email are never selected.
+const READER_COLUMNS = 'r.id, r.display_name, r.avatar_url, (u.id IS NOT NULL) AS is_staff'
+const STAFF_JOIN = `LEFT JOIN users u ON u.id = r.staff_user_id
+         AND u.is_verified AND u.role IN ('writer', 'admin')`
+
+// The CMS accounts a reader can be recognised as: a handful of rows. Note: this
+// query takes no parameter. The reader's email is compared with its rows in the
+// gateway's memory and is never sent to the database.
+const STAFF_ACCOUNTS = `SELECT id, email FROM users
+       WHERE is_verified AND role IN ('writer', 'admin')
+       ORDER BY id`
+
+interface StaffAccountRow extends Record<string, unknown> {
+  id: string
+  email: string
+}
 
 @Injectable()
 export class ReadersService {
@@ -154,7 +173,7 @@ export class ReadersService {
 
   async findReader(readerId: string): Promise<Reader | null> {
     const result = await this.db.query<ReaderRow>(
-      `SELECT ${READER_COLUMNS} FROM readers WHERE id = $1`,
+      `SELECT ${READER_COLUMNS} FROM readers r ${STAFF_JOIN} WHERE r.id = $1`,
       [readerId]
     )
     return result.rows.length > 0 ? toReader(result.rows[0]) : null
@@ -182,12 +201,22 @@ export class ReadersService {
     identity: VerifiedFirebaseIdentity,
     typedName?: string
   ): Promise<Reader> {
-    // A returning reader keeps their name; only the avatar follows the provider.
+    // Worked out before anything is written: if this read fails, the sign-in
+    // fails with the reader untouched.
+    const staffUserId = await this.findStaffAccountId(identity.email)
+
+    // A returning reader keeps their name; the avatar follows the provider and
+    // the staff link is set or cleared again at every sign-in, in the statement
+    // that writes the reader.
     const returning = await this.db.query<ReaderRow>(
-      `UPDATE readers SET avatar_url = $2, last_sign_in_at = NOW()
-       WHERE firebase_uid = $1
-       RETURNING ${READER_COLUMNS}`,
-      [identity.uid, identity.avatarUrl]
+      `WITH r AS (
+         UPDATE readers SET avatar_url = $2, last_sign_in_at = NOW(),
+                staff_user_id = $3::uuid
+         WHERE firebase_uid = $1
+         RETURNING id, display_name, avatar_url, staff_user_id
+       )
+       SELECT ${READER_COLUMNS} FROM r ${STAFF_JOIN}`,
+      [identity.uid, identity.avatarUrl, staffUserId]
     )
     if (returning.rows.length > 0) return toReader(returning.rows[0])
 
@@ -198,14 +227,31 @@ export class ReadersService {
 
     // Two first sign-ins can race; the conflict branch keeps the name that won.
     const created = await this.db.query<ReaderRow>(
-      `INSERT INTO readers (firebase_uid, display_name, avatar_url, last_sign_in_at)
-       VALUES ($1, $2, $3, NOW())
-       ON CONFLICT (firebase_uid)
-       DO UPDATE SET avatar_url = EXCLUDED.avatar_url, last_sign_in_at = NOW()
-       RETURNING ${READER_COLUMNS}`,
-      [identity.uid, name, identity.avatarUrl]
+      `WITH r AS (
+         INSERT INTO readers (firebase_uid, display_name, avatar_url, last_sign_in_at, staff_user_id)
+         VALUES ($1, $2, $3, NOW(), $4::uuid)
+         ON CONFLICT (firebase_uid)
+         DO UPDATE SET avatar_url = EXCLUDED.avatar_url, last_sign_in_at = NOW(),
+                       staff_user_id = EXCLUDED.staff_user_id
+         RETURNING id, display_name, avatar_url, staff_user_id
+       )
+       SELECT ${READER_COLUMNS} FROM r ${STAFF_JOIN}`,
+      [identity.uid, name, identity.avatarUrl, staffUserId]
     )
     return toReader(created.rows[0])
+  }
+
+  /**
+   * The id of the verified writer or admin CMS account whose email equals the
+   * sign-in email in any letter case, or null. Note: the email is compared here,
+   * in memory, and goes no further: not into a query, a log line or a response.
+   */
+  private async findStaffAccountId(email: string): Promise<string | null> {
+    const accounts = await this.db.query<StaffAccountRow>(STAFF_ACCOUNTS)
+    const wanted = email.toLowerCase()
+    // Rows arrive ordered by id, so two accounts that both match give the lowest id.
+    const match = accounts.rows.find(account => account.email.toLowerCase() === wanted)
+    return match ? match.id : null
   }
 
   private async createSession(readerId: string): Promise<string> {
@@ -226,9 +272,10 @@ export class ReadersService {
               s.refresh_token_hash = $1 AS is_current,
               s.expires_at > NOW() AS is_live,
               COALESCE(s.rotated_at > NOW() - make_interval(secs => $2), FALSE) AS in_grace,
-              r.id, r.display_name, r.avatar_url
+              ${READER_COLUMNS}
        FROM reader_sessions s
        JOIN readers r ON r.id = s.reader_id
+       ${STAFF_JOIN}
        WHERE s.refresh_token_hash = $1 OR s.previous_token_hash = $1
        ORDER BY (s.refresh_token_hash = $1) DESC
        LIMIT 1`,
@@ -245,8 +292,8 @@ export class ReadersService {
   }
 
   // Note: this line is what the "no platform-caused sign-in error" objective is
-  // queried on. It may carry the platform reader id; never an email, a token or
-  // a Firebase uid.
+  // queried on. It may carry the platform reader id; never an email, a token, a
+  // Firebase uid, or anything about a linked CMS account.
   private logSignIn(
     outcome: 'ok' | 'refused' | 'failed',
     reason: string,
@@ -267,8 +314,7 @@ function toReader(row: ReaderRow): Reader {
     id: row.id,
     displayName: row.display_name,
     avatarUrl: row.avatar_url,
-    // Staff recognition is derived on read by a later story; no reader is staff yet.
-    isStaff: false,
+    isStaff: row.is_staff === true,
   }
 }
 

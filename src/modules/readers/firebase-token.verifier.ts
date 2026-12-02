@@ -31,14 +31,17 @@ export const DISPLAY_NAME_MAX_LENGTH = 100
 export const DISPLAY_NAME_MAX_RAW_LENGTH = 400
 const AVATAR_URL_MAX_LENGTH = 2048
 
-/**
- * What the rest of the module may know about a verified Firebase identity.
- * Note: the email is checked here and deliberately not carried any further.
- */
+/** What the rest of the module may know about a verified Firebase identity. */
 export interface VerifiedFirebaseIdentity {
   uid: string
   name: string | null
   avatarUrl: string | null
+  /**
+   * The proven email, for the staff comparison at the exchange and nothing else.
+   * Note: it is compared in memory with the CMS accounts and then dropped. It
+   * must never be stored, logged, returned or placed in a token.
+   */
+  email: string
 }
 
 export function createFirebaseKeySet(): JWTVerifyGetKey {
@@ -115,11 +118,8 @@ export class FirebaseTokenVerifier {
 
     // Note: this check runs before the provider check, so an unverified password
     // account created through Firebase's public API gets the unverified reason.
-    if (
-      typeof payload.email !== 'string' ||
-      payload.email.trim().length === 0 ||
-      payload.email_verified !== true
-    ) {
+    const email = typeof payload.email === 'string' ? payload.email.trim() : ''
+    if (email.length === 0 || payload.email_verified !== true) {
       throw new ReaderEmailUnverifiedError()
     }
 
@@ -133,6 +133,7 @@ export class FirebaseTokenVerifier {
       uid: sub,
       name: displayNameFrom(payload.name),
       avatarUrl: avatarUrlFrom(payload.picture),
+      email,
     }
   }
 }

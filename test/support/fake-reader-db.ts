@@ -5,7 +5,16 @@ interface ReaderRecord {
   firebase_uid: string
   display_name: string
   avatar_url: string | null
+  staff_user_id: string | null
   sign_ins: number
+}
+
+/** The columns of a CMS account that the staff comparison reads. */
+export interface UserRecord {
+  id: string
+  email: string
+  is_verified: boolean
+  role: 'reader' | 'writer' | 'admin'
 }
 
 interface SessionRecord {
@@ -27,11 +36,16 @@ const DAY_MS = 86_400_000
 /**
  * In-memory stand-in for the reader queries, for unit and HTTP specs.
  * It models the rules the SQL states (unique uid, compare-and-swap rotation,
- * expiry, grace window); the SQL itself is exercised against PostgreSQL in the
- * local run. `clock` is the database's NOW().
+ * expiry, grace window, the staff link set at sign-in and the staff answer
+ * worked out at each read). It does not run the SQL: the statements will be
+ * exercised against PostgreSQL in the local run, which has not happened yet,
+ * and until then only the specs' assertions on the SQL text cover them.
+ * `clock` is the database's NOW().
  */
 export class FakeReaderDb {
   readers: ReaderRecord[] = []
+  /** CMS accounts, for the staff comparison. Change a role in place; delete with `deleteUser`. */
+  users: UserRecord[] = []
   sessions: SessionRecord[] = []
   statements: Array<{ sql: string; params: unknown[] }> = []
   clock = Date.now()
@@ -46,6 +60,25 @@ export class FakeReaderDb {
 
   end = (): Promise<void> => Promise.resolve()
 
+  /** Deletes a CMS account as PostgreSQL would: `staff_user_id` is ON DELETE SET NULL. */
+  deleteUser(id: string): void {
+    this.users = this.users.filter(user => user.id !== id)
+    for (const reader of this.readers) {
+      if (reader.staff_user_id === id) reader.staff_user_id = null
+    }
+  }
+
+  // The join every reader read goes through: the link, and the account as it is now.
+  private publicColumns(reader: ReaderRecord): Record<string, unknown> {
+    const linked = this.users.find(user => user.id === reader.staff_user_id)
+    return {
+      id: reader.id,
+      display_name: reader.display_name,
+      avatar_url: reader.avatar_url,
+      is_staff: linked !== undefined && isStaffAccount(linked),
+    }
+  }
+
   query = async (sql: string, params: unknown[] = []): Promise<QueryResult> => {
     this.statements.push({ sql, params })
     if (this.beforeQuery) await this.beforeQuery(sql)
@@ -55,34 +88,47 @@ export class FakeReaderDb {
       throw error
     }
 
+    // The staff accounts the gateway compares the sign-in email with, in its own memory.
+    if (sql.includes('SELECT id, email FROM users') && sql.includes('is_verified')) {
+      return result(
+        this.users
+          .filter(isStaffAccount)
+          .sort((a, b) => a.id.localeCompare(b.id))
+          .map(user => ({ id: user.id, email: user.email }))
+      )
+    }
+
     if (sql.includes('UPDATE readers SET avatar_url')) {
       const reader = this.readers.find(entry => entry.firebase_uid === params[0])
       if (!reader) return result([])
       reader.avatar_url = params[1] as string | null
+      reader.staff_user_id = params[2] as string | null
       reader.sign_ins += 1
-      return result([publicColumns(reader)])
+      return result([this.publicColumns(reader)])
     }
 
     if (sql.includes('INSERT INTO readers')) {
       let reader = this.readers.find(entry => entry.firebase_uid === params[0])
       if (reader) {
         reader.avatar_url = params[2] as string | null
+        reader.staff_user_id = params[3] as string | null
       } else {
         reader = {
           id: randomUUID(),
           firebase_uid: params[0] as string,
           display_name: params[1] as string,
           avatar_url: params[2] as string | null,
+          staff_user_id: params[3] as string | null,
           sign_ins: 1,
         }
         this.readers.push(reader)
       }
-      return result([publicColumns(reader)])
+      return result([this.publicColumns(reader)])
     }
 
-    if (sql.includes('FROM readers WHERE id = $1')) {
+    if (sql.includes('WHERE r.id = $1')) {
       const reader = this.readers.find(entry => entry.id === params[0])
-      return result(reader ? [publicColumns(reader)] : [])
+      return result(reader ? [this.publicColumns(reader)] : [])
     }
 
     if (sql.includes('DELETE FROM reader_sessions WHERE expires_at')) {
@@ -117,7 +163,7 @@ export class FakeReaderDb {
           is_live: session.expires_at > this.clock,
           in_grace:
             session.rotated_at !== null && session.rotated_at > this.clock - graceSeconds * 1000,
-          ...publicColumns(reader),
+          ...this.publicColumns(reader),
         },
       ])
     }
@@ -157,8 +203,8 @@ export class FakeReaderDb {
   }
 }
 
-function publicColumns(reader: ReaderRecord): Record<string, unknown> {
-  return { id: reader.id, display_name: reader.display_name, avatar_url: reader.avatar_url }
+function isStaffAccount(user: UserRecord): boolean {
+  return user.is_verified && (user.role === 'writer' || user.role === 'admin')
 }
 
 function result(rows: Array<Record<string, unknown>>): QueryResult {
