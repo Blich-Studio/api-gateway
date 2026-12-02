@@ -59,6 +59,9 @@ module "api_gateway" {
     ALLOWED_ORIGINS     = "https://blichstudio.com,https://www.blichstudio.com,https://admin.blichstudio.com"
     GCP_PROJECT_ID      = data.terraform_remote_state.shared.outputs.project_id
     POSTGRES_SSL        = "false"
+    # Reader sign-in: the Firebase project whose ID tokens the exchange accepts.
+    # Empty while the shared reader_sign_in_enabled switch is off.
+    FIREBASE_PROJECT_ID = data.terraform_remote_state.shared.outputs.firebase_project_id
   }
 
   secret_environment_variables = {
