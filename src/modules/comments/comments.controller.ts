@@ -9,10 +9,8 @@ import {
   Query,
   UseGuards,
   ParseUUIDPipe,
-  ParseEnumPipe,
   Inject,
 } from '@nestjs/common'
-import { Throttle } from '@nestjs/throttler'
 import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth } from '@nestjs/swagger'
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard'
 import { OptionalJwtAuthGuard } from '../auth/guards/optional-jwt-auth.guard'
@@ -20,12 +18,7 @@ import { RolesGuard } from '../auth/guards/roles.guard'
 import { Roles } from '../auth/decorators/roles.decorator'
 import { CurrentUser } from '../auth/decorators/current-user.decorator'
 import { CommentsService } from './comments.service'
-import {
-  CreateCommentDto,
-  GuestCommentDto,
-  UpdateCommentDto,
-  CommentQueryDto,
-} from './dto/comment.dto'
+import { CreateCommentDto, UpdateCommentDto, CommentQueryDto } from './dto/comment.dto'
 import { POSTGRES_CLIENT, type PostgresClient } from '../database/postgres.module'
 
 interface AuthUser {
@@ -33,11 +26,9 @@ interface AuthUser {
   email: string
 }
 
-enum GuestTarget {
-  Articles = 'articles',
-  Projects = 'projects',
-}
-
+// Note: the three writes below are for CMS accounts with the writer or admin role
+// only. A website reader writes through `reader-comments`, with a reader token;
+// an account with the reader role cannot write a comment at all.
 @ApiTags('comments')
 @Controller('comments')
 export class CommentsController {
@@ -63,22 +54,11 @@ export class CommentsController {
     return this.commentsService.findById(id, user?.userId)
   }
 
-  @Post('guest/:target/:id')
-  @Throttle({ default: { limit: 8, ttl: 60_000 } })
-  async guest(
-    @Param('target', new ParseEnumPipe(GuestTarget)) target: GuestTarget,
-    @Param('id', ParseUUIDPipe) id: string,
-    @Body() dto: GuestCommentDto
-  ) {
-    await this.commentsService.createGuest(target, id, dto)
-    return { status: 'pending' }
-  }
-
   @Post()
-  @Roles('reader', 'writer', 'admin')
+  @Roles('writer', 'admin')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'Create a new comment (any authenticated user)' })
+  @ApiOperation({ summary: 'Create a new comment (writer or admin CMS account)' })
   @ApiResponse({ status: 201, description: 'Comment created successfully' })
   @ApiResponse({ status: 400, description: 'Invalid request' })
   async create(@Body() dto: CreateCommentDto, @CurrentUser() user: AuthUser) {
@@ -86,7 +66,7 @@ export class CommentsController {
   }
 
   @Put(':id')
-  @Roles('reader', 'writer', 'admin')
+  @Roles('writer', 'admin')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Update a comment (own comments or admin)' })
@@ -104,7 +84,7 @@ export class CommentsController {
   }
 
   @Delete(':id')
-  @Roles('reader', 'writer', 'admin')
+  @Roles('writer', 'admin')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Delete a comment (own comments or admin)' })

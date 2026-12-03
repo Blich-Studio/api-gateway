@@ -6,6 +6,8 @@ export const CommentUserSchema = z.object({
   id: z.string().uuid(),
   displayName: z.string(),
   avatarUrl: z.string().nullable(),
+  // Worked out at each read from the author's CMS account as it is now.
+  isStaff: z.boolean(),
 })
 
 // Base comment schema without replies (to avoid circular reference issues)
@@ -86,9 +88,17 @@ export const PaginationMetaSchema = z.object({
 export type CommentResponse = z.infer<typeof CommentResponseSchema>
 export type PaginationMeta = z.infer<typeof PaginationMetaSchema>
 
-export const GuestCommentSchema = z.strictObject({
-  name: z.string().trim().min(1).max(100),
-  email: z.email().trim().max(254),
-  comment: z.string().trim().min(1).max(3000),
-})
-export class GuestCommentDto extends createZodDto(GuestCommentSchema) {}
+// What a signed-in website reader may send. The author is never in the body: it
+// is the reader the token names. Unknown fields are refused.
+export const READER_COMMENT_MAX_LENGTH = 3000
+export const ReaderCommentSchema = z
+  .strictObject({
+    content: z.string().trim().min(1).max(READER_COMMENT_MAX_LENGTH),
+    articleId: z.string().uuid().optional(),
+    projectId: z.string().uuid().optional(),
+    parentId: z.string().uuid().optional(),
+  })
+  .refine(data => (data.articleId === undefined) !== (data.projectId === undefined), {
+    message: 'Either articleId or projectId must be provided, but not both',
+  })
+export class ReaderCommentDto extends createZodDto(ReaderCommentSchema) {}

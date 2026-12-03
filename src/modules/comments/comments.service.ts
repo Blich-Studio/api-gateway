@@ -6,22 +6,33 @@ import {
   ForbiddenException,
   BadRequestException,
 } from '@nestjs/common'
+import {
+  CommentParentInvalidError,
+  CommentTargetNotFoundError,
+  ReaderCommentRateLimitedError,
+} from '../../common/errors'
 import { POSTGRES_CLIENT, type PostgresClient } from '../database/postgres.module'
 import {
   CreateCommentDto,
-  GuestCommentDto,
+  ReaderCommentDto,
   UpdateCommentDto,
   CommentQueryDto,
   type CommentResponse,
   type PaginationMeta,
 } from './dto/comment.dto'
 
+/** A reader may store this many comments and replies together in any window. */
+export const READER_COMMENT_LIMIT = 8
+export const READER_COMMENT_WINDOW_SECONDS = 60
+
 interface CommentRow {
   id: string
   content: string
   user_id: string | null
-  user_display_name: string
-  user_avatar_url: string | null
+  reader_id: string | null
+  author_name: string
+  author_avatar_url: string | null
+  author_is_staff: boolean
   article_id: string | null
   project_id: string | null
   parent_id: string | null
@@ -31,35 +42,108 @@ interface CommentRow {
   updated_at: Date
 }
 
+// The one select every comment read goes through, and with `toResponse` the one
+// place that decides what a response says about an author: a CMS account, a
+// reader, or a guest name. Note: columns are named one by one. `guest_email`,
+// `firebase_uid`, `staff_user_id` and every account column but the name and
+// avatar are never selected, so they cannot reach a response.
+// The staff answer is worked out at each read: a reader whose linked account is
+// verified and a writer or admin now, or such an account writing directly.
+const COMMENT_SELECT = `SELECT c.id, c.content, c.user_id, c.reader_id, c.article_id, c.project_id,
+        c.parent_id, c.status, c.likes_count, c.created_at, c.updated_at,
+        COALESCE(c.guest_name, r.display_name, u.display_name, u.nickname, u.first_name, 'User') AS author_name,
+        COALESCE(r.avatar_url, u.avatar_url) AS author_avatar_url,
+        (su.id IS NOT NULL OR COALESCE(u.is_verified AND u.role IN ('writer', 'admin'), false)) AS author_is_staff
+       FROM comments c
+       LEFT JOIN users u ON u.id = c.user_id
+       LEFT JOIN readers r ON r.id = c.reader_id
+       LEFT JOIN users su ON su.id = r.staff_user_id AND su.is_verified AND su.role IN ('writer', 'admin')`
+
+function toResponse(row: CommentRow, isLiked: boolean): CommentResponse {
+  return {
+    id: row.id,
+    content: row.content,
+    user: {
+      // The account id, else the reader id, else (a guest) the comment's own id.
+      id: row.user_id ?? row.reader_id ?? row.id,
+      displayName: row.author_name,
+      avatarUrl: row.author_avatar_url,
+      isStaff: row.author_is_staff,
+    },
+    userId: row.user_id,
+    articleId: row.article_id,
+    projectId: row.project_id,
+    parentId: row.parent_id,
+    status: row.status,
+    likesCount: row.likes_count,
+    isLiked,
+    createdAt: row.created_at.toISOString(),
+    updatedAt: row.updated_at.toISOString(),
+  }
+}
+
 @Injectable()
 export class CommentsService {
   constructor(@Inject(POSTGRES_CLIENT) private readonly db: PostgresClient) {}
 
-  async createGuest(
-    target: 'articles' | 'projects',
-    id: string,
-    dto: GuestCommentDto
-  ): Promise<void> {
-    const column = target === 'articles' ? 'article_id' : 'project_id'
-    const result = await this.db.query(
-      `INSERT INTO comments (content, guest_name, guest_email, ${column}, status)
-       SELECT $1, $2, $3, id, 'pending' FROM ${target} WHERE id = $4 AND status = 'published'
-       FOR SHARE`,
-      [dto.comment, dto.name, dto.email, id]
-    )
-    if (!result.rowCount) throw new NotFoundException('Content not found')
-  }
-
   /**
-   * Check if user has liked a comment (used by single-comment lookups)
+   * Stores a comment or a one-level reply by a signed-in website reader, approved
+   * at once. Only on a published article or project: a reader has no author or
+   * admin exception. Limited per reader, counted from the stored comments so the
+   * limit is the same on every gateway instance.
    */
-  private async hasUserLiked(commentId: string, userId?: string): Promise<boolean> {
-    if (!userId) return false
-    const result = await this.db.query(
-      'SELECT 1 FROM likes WHERE comment_id = $1 AND user_id = $2',
-      [commentId, userId]
+  async createForReader(readerId: string, dto: ReaderCommentDto): Promise<CommentResponse> {
+    const recent = await this.db.query(
+      `SELECT count(*)::int AS recent,
+              CEIL(EXTRACT(EPOCH FROM (min(created_at) + make_interval(secs => $2) - now())))::int AS wait_seconds
+       FROM comments
+       WHERE reader_id = $1 AND created_at > now() - make_interval(secs => $2)`,
+      [readerId, READER_COMMENT_WINDOW_SECONDS]
     )
-    return result.rows.length > 0
+    if ((recent.rows[0]?.recent as number) >= READER_COMMENT_LIMIT) {
+      const wait = Number(recent.rows[0].wait_seconds)
+      throw new ReaderCommentRateLimitedError(
+        Math.min(READER_COMMENT_WINDOW_SECONDS, Math.max(1, Number.isFinite(wait) ? wait : 1))
+      )
+    }
+
+    const [table, column, targetId] = dto.articleId
+      ? (['articles', 'article_id', dto.articleId] as const)
+      : (['projects', 'project_id', dto.projectId] as const)
+
+    // One statement: the target must be published and, for a reply, the parent
+    // must be an approved top-level comment on that same target.
+    const inserted = await this.db
+      .query(
+        `INSERT INTO comments (content, reader_id, ${column}, parent_id, status)
+         SELECT $1, $2, t.id, $4::uuid, 'approved' FROM ${table} t
+         WHERE t.id = $3 AND t.status = 'published'
+           AND ($4::uuid IS NULL OR EXISTS (
+             SELECT 1 FROM comments p
+             WHERE p.id = $4 AND p.parent_id IS NULL AND p.status = 'approved' AND p.${column} = t.id
+           ))
+         FOR SHARE OF t
+         RETURNING id`,
+        [dto.content, readerId, targetId, dto.parentId ?? null]
+      )
+      .catch((error: unknown) => {
+        // The parent was deleted between the check and the insert.
+        if ((error as { constraint?: string } | null)?.constraint === 'comments_parent_id_fkey') {
+          throw new CommentParentInvalidError()
+        }
+        throw error
+      })
+
+    if (inserted.rows.length === 0) {
+      const target = await this.db.query(
+        `SELECT 1 FROM ${table} WHERE id = $1 AND status = 'published'`,
+        [targetId]
+      )
+      if (target.rows.length === 0 || !dto.parentId) throw new CommentTargetNotFoundError()
+      throw new CommentParentInvalidError()
+    }
+
+    return this.findById(inserted.rows[0].id as string)
   }
 
   /**
@@ -88,93 +172,25 @@ export class CommentsService {
     if (parentIds.length === 0) return map
 
     const result = await this.db.query(
-      `SELECT
-        c.*,
-        COALESCE(c.guest_name, u.display_name, u.nickname, u.first_name, 'User') as user_display_name,
-        u.avatar_url as user_avatar_url
-       FROM comments c
-       LEFT JOIN users u ON u.id = c.user_id
+      `${COMMENT_SELECT}
        WHERE c.parent_id = ANY($1) AND ${commentVisibility('c', '$2')}
        ORDER BY c.created_at ASC`,
       [parentIds, userId ?? null]
     )
 
     const replyRows = result.rows as unknown as CommentRow[]
-    const replyIds = replyRows.map(r => r.id)
-    const likedReplyIds = await this.getLikedCommentIdsBatch(replyIds, userId)
+    const likedReplyIds = await this.getLikedCommentIdsBatch(
+      replyRows.map(r => r.id),
+      userId
+    )
 
     for (const row of replyRows) {
       const parentId = row.parent_id ?? ''
-      if (!map.has(parentId)) map.set(parentId, [])
-      const replies = map.get(parentId)
-      if (!replies) continue
-      replies.push({
-        id: row.id,
-        content: row.content,
-        user: {
-          id: row.user_id ?? row.id,
-          displayName: row.user_display_name,
-          avatarUrl: row.user_avatar_url,
-        },
-        userId: row.user_id,
-        articleId: row.article_id,
-        projectId: row.project_id,
-        parentId: row.parent_id,
-        status: row.status,
-        likesCount: row.likes_count,
-        isLiked: likedReplyIds.has(row.id),
-        createdAt: row.created_at.toISOString(),
-        updatedAt: row.updated_at.toISOString(),
-      })
+      const replies = map.get(parentId) ?? []
+      replies.push(toResponse(row, likedReplyIds.has(row.id)))
+      map.set(parentId, replies)
     }
     return map
-  }
-
-  /**
-   * Map database row to response
-   */
-  private async mapToResponse(row: CommentRow, userId?: string): Promise<CommentResponse> {
-    const isLiked = await this.hasUserLiked(row.id, userId)
-
-    return {
-      id: row.id,
-      content: row.content,
-      user: {
-        id: row.user_id ?? row.id,
-        displayName: row.user_display_name,
-        avatarUrl: row.user_avatar_url,
-      },
-      userId: row.user_id,
-      articleId: row.article_id,
-      projectId: row.project_id,
-      parentId: row.parent_id,
-      status: row.status,
-      likesCount: row.likes_count,
-      isLiked,
-      createdAt: row.created_at.toISOString(),
-      updatedAt: row.updated_at.toISOString(),
-    }
-  }
-
-  /**
-   * Get replies for a comment
-   */
-  private async getReplies(parentId: string, userId?: string): Promise<CommentResponse[]> {
-    const result = await this.db.query(
-      `SELECT
-        c.*,
-        COALESCE(c.guest_name, u.display_name, u.nickname, u.first_name, 'User') as user_display_name,
-        u.avatar_url as user_avatar_url
-       FROM comments c
-       LEFT JOIN users u ON u.id = c.user_id
-       WHERE c.parent_id = $1 AND ${commentVisibility('c', '$2')}
-       ORDER BY c.created_at ASC`,
-      [parentId, userId ?? null]
-    )
-
-    return Promise.all(
-      result.rows.map(row => this.mapToResponse(row as unknown as CommentRow, userId))
-    )
   }
 
   /**
@@ -225,12 +241,7 @@ export class CommentsService {
     params.push(query.limit, offset)
 
     const result = await this.db.query(
-      `SELECT
-        c.*,
-        COALESCE(c.guest_name, u.display_name, u.nickname, u.first_name, 'User') as user_display_name,
-        u.avatar_url as user_avatar_url
-       FROM comments c
-       LEFT JOIN users u ON u.id = c.user_id
+      `${COMMENT_SELECT}
        ${whereClause}
        ORDER BY c.created_at DESC
        LIMIT $${paramIndex++} OFFSET $${paramIndex}`,
@@ -240,30 +251,16 @@ export class CommentsService {
     const totalPages = Math.ceil(total / query.limit)
 
     // Batch fetch likes and replies to avoid N+1 queries
-    const commentIds = result.rows.map(r => r.id as string)
+    const rows = result.rows as unknown as CommentRow[]
+    const commentIds = rows.map(r => r.id)
     const [likedIds, repliesMap] = await Promise.all([
       this.getLikedCommentIdsBatch(commentIds, userId),
       this.getRepliesBatch(commentIds, userId),
     ])
 
-    const comments: CommentResponse[] = (result.rows as unknown as CommentRow[]).map(row => ({
-      id: row.id,
-      content: row.content,
-      user: {
-        id: row.user_id ?? row.id,
-        displayName: row.user_display_name,
-        avatarUrl: row.user_avatar_url,
-      },
-      userId: row.user_id,
-      articleId: row.article_id,
-      projectId: row.project_id,
-      parentId: row.parent_id,
-      status: row.status,
-      likesCount: row.likes_count,
-      isLiked: likedIds.has(row.id),
+    const comments: CommentResponse[] = rows.map(row => ({
+      ...toResponse(row, likedIds.has(row.id)),
       replies: repliesMap.get(row.id) ?? [],
-      createdAt: row.created_at.toISOString(),
-      updatedAt: row.updated_at.toISOString(),
     }))
 
     return {
@@ -284,12 +281,7 @@ export class CommentsService {
    */
   async findById(id: string, userId?: string): Promise<CommentResponse> {
     const result = await this.db.query(
-      `SELECT
-        c.*,
-        COALESCE(c.guest_name, u.display_name, u.nickname, u.first_name, 'User') as user_display_name,
-        u.avatar_url as user_avatar_url
-       FROM comments c
-       LEFT JOIN users u ON u.id = c.user_id
+      `${COMMENT_SELECT}
        WHERE c.id = $1 AND ${commentVisibility('c', '$2')}`,
       [id, userId ?? null]
     )
@@ -298,9 +290,12 @@ export class CommentsService {
       throw new NotFoundException(`Comment with ID ${id} not found`)
     }
 
-    const comment = await this.mapToResponse(result.rows[0] as unknown as CommentRow, userId)
-    comment.replies = await this.getReplies(comment.id, userId)
-    return comment
+    const row = result.rows[0] as unknown as CommentRow
+    const [likedIds, repliesMap] = await Promise.all([
+      this.getLikedCommentIdsBatch([row.id], userId),
+      this.getRepliesBatch([row.id], userId),
+    ])
+    return { ...toResponse(row, likedIds.has(row.id)), replies: repliesMap.get(row.id) ?? [] }
   }
 
   /**
@@ -310,7 +305,9 @@ export class CommentsService {
     // Validate parent comment if provided
     if (dto.parentId) {
       const parent = await this.db.query(
-        `SELECT article_id, project_id FROM comments c WHERE id = $1 AND ${commentVisibility('c', '$2')}`,
+        // Replies are one level deep: the parent must itself be a top-level comment.
+        `SELECT article_id, project_id FROM comments c
+         WHERE id = $1 AND c.parent_id IS NULL AND ${commentVisibility('c', '$2')}`,
         [dto.parentId, userId]
       )
       if (parent.rows.length === 0) {
