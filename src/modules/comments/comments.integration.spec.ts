@@ -344,6 +344,145 @@ describe.skipIf(!adminUrl)('comments against PostgreSQL', () => {
     })
   })
 
+  describe('a reader changes their own comments', () => {
+    const NOT_FOUND = { code: 'COMMENT_NOT_FOUND', status: 404 }
+    const snapshot = (ids: string[]) =>
+      sql('SELECT * FROM comments WHERE id = ANY($1) ORDER BY id', [ids])
+    const ids = async (page: string) =>
+      (await sql<{ content: string }>('SELECT content FROM comments WHERE article_id = $1 ORDER BY created_at, content', [page])).map(row => row.content)
+
+    it('edits a comment and a reply: only the text and updated_at differ afterwards', async () => {
+      const page = await target('articles', 'published', author)
+      const ada = await reader('Editing Reader')
+      const top = await service.createForReader(ada, body({ content: 'Top', articleId: page }))
+      const reply = await service.createForReader(ada, body({ content: 'Reply', articleId: page, parentId: top.id }))
+      // An earlier moment, so the trigger's new updated_at is seen to differ.
+      await pool.query(
+        `UPDATE comments SET created_at = now() - interval '2 hours' WHERE id = ANY($1)`,
+        [[top.id, reply.id]]
+      )
+      await pool.query(`ALTER TABLE comments DISABLE TRIGGER update_comments_updated_at`)
+      await pool.query(`UPDATE comments SET updated_at = created_at WHERE id = ANY($1)`, [[top.id, reply.id]])
+      await pool.query(`ALTER TABLE comments ENABLE TRIGGER update_comments_updated_at`)
+
+      for (const [comment, text] of [[top, 'Top, corrected'], [reply, 'Reply, corrected']] as const) {
+        const before = await stored(comment.id)
+        const edited = await service.updateForReader(ada, comment.id, text)
+        const after = await stored(comment.id)
+
+        expect(edited).toMatchObject({ id: comment.id, content: text, status: 'approved', parentId: comment.parentId, user: { id: ada } })
+        expect(new Date(edited.updatedAt).getTime()).toBeGreaterThan(new Date(edited.createdAt).getTime())
+        const changed = Object.keys(before).filter(
+          key => JSON.stringify(before[key]) !== JSON.stringify(after[key])
+        )
+        expect(changed.sort()).toEqual(['content', 'updated_at'])
+        expect(after).toMatchObject({ content: text, status: 'approved', reader_id: ada })
+      }
+      const shown = await list(page)
+      expect(shown.data.map(entry => entry.content)).toEqual(['Top, corrected'])
+      expect(shown.data[0].replies?.map(entry => entry.content)).toEqual(['Reply, corrected'])
+    })
+
+    it('deletes a reply alone, and a comment with every reply under it', async () => {
+      const page = await target('articles', 'published', author)
+      const ada = await reader('Deleting Reader')
+      const other = await reader('Other Reader')
+      const top = await service.createForReader(ada, body({ content: 'top', articleId: page }))
+      const kept = await service.createForReader(other, body({ content: 'kept', articleId: page }))
+      await service.createForReader(other, body({ content: 'under top, by another', articleId: page, parentId: top.id }))
+      await pool.query(
+        `INSERT INTO comments (content, guest_name, guest_email, article_id, parent_id, status)
+         VALUES ('under top, by a guest', 'Guest', 'guest@example.test', $1, $2, 'approved')`,
+        [page, top.id]
+      )
+      await service.createForReader(other, body({ content: 'under kept', articleId: page, parentId: kept.id }))
+      const ownReply = await service.createForReader(ada, body({ content: 'own reply under kept', articleId: page, parentId: kept.id }))
+
+      await service.deleteForReader(ada, ownReply.id)
+      expect((await ids(page)).sort()).toEqual([
+        'kept',
+        'top',
+        'under kept',
+        'under top, by a guest',
+        'under top, by another',
+      ])
+
+      await service.deleteForReader(ada, top.id)
+      expect((await ids(page)).sort()).toEqual(['kept', 'under kept'])
+      await expect(service.deleteForReader(ada, top.id)).rejects.toMatchObject(NOT_FOUND)
+      await expect(service.updateForReader(ada, top.id, 'Late')).rejects.toMatchObject(NOT_FOUND)
+    })
+
+    it("leaves another reader's, a guest's and an account's comment untouched", async () => {
+      const page = await target('articles', 'published', author)
+      const ada = await reader('Reaching Reader')
+      const other = await reader('Owner Reader')
+      const theirs = await service.createForReader(other, body({ content: 'theirs', articleId: page }))
+      const account = await service.create({ content: 'account', articleId: page }, author)
+      const [guest] = await sql<{ id: string }>(
+        `INSERT INTO comments (content, guest_name, guest_email, article_id, status)
+         VALUES ('guest', 'Guest', 'guest@example.test', $1, 'approved') RETURNING id`,
+        [page]
+      )
+      const all = [theirs.id, account.id, guest.id]
+      const before = await snapshot(all)
+
+      for (const id of [...all, '00000000-0000-4000-8000-000000000000']) {
+        await expect(service.updateForReader(ada, id, 'Taken over'), id).rejects.toMatchObject(NOT_FOUND)
+        await expect(service.deleteForReader(ada, id), id).rejects.toMatchObject(NOT_FOUND)
+      }
+      // A reader id equal to an account id does not open the account's comment either.
+      await expect(service.updateForReader(author, account.id, 'Taken over')).rejects.toMatchObject(NOT_FOUND)
+      await expect(service.deleteForReader(author, account.id)).rejects.toMatchObject(NOT_FOUND)
+      expect(await snapshot(all)).toEqual(before)
+    })
+
+    it('leaves a comment of their own that is not approved, or whose page is no longer published', async () => {
+      const page = await target('articles', 'published', author)
+      const hidden = await target('articles', 'published', author)
+      const ada = await reader('Moderated Reader')
+      const held: string[] = []
+      for (const status of ['pending', 'rejected', 'spam']) {
+        const comment = await service.createForReader(ada, body({ content: status, articleId: page }))
+        await pool.query('UPDATE comments SET status = $1 WHERE id = $2', [status, comment.id])
+        held.push(comment.id)
+      }
+      const before = await snapshot(held)
+      for (const id of held) {
+        await expect(service.updateForReader(ada, id, 'Reworded'), id).rejects.toMatchObject(NOT_FOUND)
+        await expect(service.deleteForReader(ada, id), id).rejects.toMatchObject(NOT_FOUND)
+      }
+      expect(await snapshot(held)).toEqual(before)
+
+      // An approved comment on a page taken down: not editable (it is not shown), still removable.
+      const onHidden = await service.createForReader(ada, body({ content: 'on hidden', articleId: hidden }))
+      await pool.query(`UPDATE articles SET status = 'draft' WHERE id = $1`, [hidden])
+      await expect(service.updateForReader(ada, onHidden.id, 'Reworded')).rejects.toMatchObject(NOT_FOUND)
+      expect((await stored(onHidden.id)).content).toBe('on hidden')
+      await service.deleteForReader(ada, onHidden.id)
+      expect(await stored(onHidden.id)).toBeUndefined()
+    })
+
+    it('knows the reader by id alone: a second session of the same reader edits and deletes', async () => {
+      const page = await target('articles', 'published', author)
+      const ada = await reader('Two Device Reader')
+      for (const token of ['hash-laptop', 'hash-phone']) {
+        await pool.query(
+          `INSERT INTO reader_sessions (reader_id, refresh_token_hash, expires_at)
+           VALUES ($1, $2, now() + interval '30 days')`,
+          [ada, `${token}-${ada}`]
+        )
+      }
+      const own = await service.createForReader(ada, body({ content: 'From the laptop', articleId: page }))
+      // Another instance of the gateway, as the second device may reach.
+      const elsewhere = new CommentsService(pool as unknown as PostgresClient)
+      await expect(elsewhere.updateForReader(ada, own.id, 'From the phone')).resolves.toMatchObject({ content: 'From the phone' })
+      await elsewhere.deleteForReader(ada, own.id)
+      expect(await stored(own.id)).toBeUndefined()
+      expect(await sql('SELECT 1 FROM reader_sessions WHERE reader_id = $1', [ada])).toHaveLength(2)
+    })
+  })
+
   describe('the author of a comment', () => {
     let page: string
     const authors = async () => {

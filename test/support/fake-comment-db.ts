@@ -208,6 +208,25 @@ export class FakeCommentDb {
         }),
       ] as unknown as Rows
     }
+    // A reader's own comment: the owner and the status are part of the statement.
+    if (text.startsWith('UPDATE comments c SET content')) {
+      const [content, id, readerId] = params as [string, string, string]
+      const found = this.comments.find(
+        entry => entry.id === id && entry.reader_id === readerId && this.visible(entry, null)
+      )
+      if (!found) return []
+      found.content = content
+      return [{ id }]
+    }
+    if (text.startsWith('DELETE FROM comments WHERE id = $1 AND reader_id = $2')) {
+      const [id, readerId] = params as [string, string]
+      const found = this.comments.find(
+        entry => entry.id === id && entry.reader_id === readerId && entry.status === 'approved'
+      )
+      if (!found) return []
+      this.comments = this.comments.filter(entry => entry.id !== id && entry.parent_id !== id)
+      return [{ id }]
+    }
     if (text.startsWith('SELECT user_id FROM comments WHERE id')) {
       const found = this.comments.find(entry => entry.id === params[0])
       return found ? [{ user_id: found.user_id }] : []

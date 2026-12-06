@@ -17,6 +17,7 @@ import { MigrationService } from '../database/migration.service'
 import { POSTGRES_CLIENT } from '../database/postgres.module'
 import { FIREBASE_KEY_SET } from '../readers/firebase-token.verifier'
 import { CommentsModule } from './comments.module'
+import { CommentsService } from './comments.service'
 
 const PROJECT = 'blich-test-project'
 const READER_EMAIL = 'ada@example.com'
@@ -93,6 +94,16 @@ describe('Reader comments HTTP boundaries', () => {
     const call = http().post('/reader-comments')
     if (token) call.auth(token, { type: 'bearer' })
     return call.send(body).then(seen)
+  }
+  const patch = (token: string | undefined, id: string, body: Record<string, unknown>) => {
+    const call = http().patch('/reader-comments/' + id)
+    if (token) call.auth(token, { type: 'bearer' })
+    return call.send(body).then(seen)
+  }
+  const remove = (token: string | undefined, id: string) => {
+    const call = http().delete('/reader-comments/' + id)
+    if (token) call.auth(token, { type: 'bearer' })
+    return call.then(seen)
   }
   const listOf = async (query: string) =>
     seen(await http().get('/comments?status=approved&limit=20&' + query).expect(200)).body as {
@@ -178,6 +189,10 @@ describe('Reader comments HTTP boundaries', () => {
     store.published.articles = new Set([ARTICLE, OTHER_ARTICLE])
     store.published.projects = new Set([PROJECT_ID])
     bodies.length = 0
+    // Each test starts with an empty edit-and-delete limiter and the real clock.
+    const service = app.get(CommentsService)
+    ;(service as unknown as { changes: Map<string, number[]> }).changes.clear()
+    service.now = Date.now
   })
 
   describe('a signed-in reader', () => {
@@ -302,6 +317,164 @@ describe('Reader comments HTTP boundaries', () => {
     })
   })
 
+  describe('a reader changes their own comments', () => {
+    const NOT_FOUND = { status: 404, code: 'COMMENT_NOT_FOUND' }
+    const answer = (response: { status: number; body: { code?: string } }) => ({
+      status: response.status,
+      code: response.body.code,
+    })
+
+    it('edits the text of a comment and of a reply, and nothing else', async () => {
+      const session = await signIn('Plain Reader', 'plain@example.com')
+      const top = (await post(session.access_token, { content: 'Top', articleId: ARTICLE })).body as Comment
+      const reply = (await post(session.access_token, { content: 'Reply', articleId: ARTICLE, parentId: top.id })).body as Comment
+      const before = store.comments.map(entry => ({ ...entry }))
+
+      const edited = await patch(session.access_token, top.id, { content: '  Top, corrected  ' })
+      expect(edited.status).toBe(200)
+      expect(edited.body).toMatchObject({ id: top.id, content: 'Top, corrected', status: 'approved', parentId: null, user: session.reader })
+      const editedReply = await patch(session.access_token, reply.id, { content: 'Reply, corrected' })
+      expect(editedReply.status).toBe(200)
+      expect(editedReply.body).toMatchObject({ id: reply.id, content: 'Reply, corrected', status: 'approved', parentId: top.id })
+
+      expect(store.comments).toEqual([
+        { ...before[0], content: 'Top, corrected' },
+        { ...before[1], content: 'Reply, corrected' },
+      ])
+      const page = await listOf('articleId=' + ARTICLE)
+      expect(page.data.map(entry => entry.content)).toEqual(['Top, corrected'])
+      expect(page.data[0].replies?.map(entry => entry.content)).toEqual(['Reply, corrected'])
+    })
+
+    it('deletes a comment with the replies under it, and a reply alone', async () => {
+      const session = await signIn()
+      const other = await signIn('Other Reader', 'other@example.com')
+      const top = (await post(session.access_token, { content: 'Top', articleId: ARTICLE })).body as Comment
+      const kept = (await post(other.access_token, { content: 'Kept', articleId: ARTICLE })).body as Comment
+      await post(other.access_token, { content: 'Under top', articleId: ARTICLE, parentId: top.id })
+      const ownReply = (await post(session.access_token, { content: 'Own reply', articleId: ARTICLE, parentId: kept.id })).body as Comment
+
+      const reply = await remove(session.access_token, ownReply.id)
+      expect(reply.status).toBe(204)
+      expect(reply.body).toEqual({})
+      expect(store.comments.map(entry => entry.content)).toEqual(['Top', 'Kept', 'Under top'])
+
+      expect((await remove(session.access_token, top.id)).status).toBe(204)
+      expect(store.comments.map(entry => entry.content)).toEqual(['Kept'])
+      // Gone is gone: a second delete and a late edit get the one answer.
+      expect(answer(await remove(session.access_token, top.id))).toEqual(NOT_FOUND)
+      expect(answer(await patch(session.access_token, top.id, { content: 'Late' }))).toEqual(NOT_FOUND)
+    })
+
+    it("is refused on another reader's, a guest's and an account's comment, with one answer and no change", async () => {
+      const session = await signIn()
+      const other = await signIn('Other Reader', 'other@example.com')
+      const theirs = (await post(other.access_token, { content: 'Theirs', articleId: ARTICLE })).body as Comment
+      const guest = store.add({ content: 'Guest words', guest_name: 'Guest', guest_email: GUEST_EMAIL, article_id: ARTICLE })
+      const account = store.add({ content: 'From the studio', user_id: WRITER.id, article_id: ARTICLE })
+      const before = store.comments.map(entry => ({ ...entry }))
+
+      for (const id of [theirs.id, guest.id, account.id, UNKNOWN]) {
+        const edit = await patch(session.access_token, id, { content: 'Taken over' })
+        expect({ ...answer(edit), statusCode: edit.body.statusCode, id }).toEqual({ ...NOT_FOUND, statusCode: 404, id })
+        expect({ ...answer(await remove(session.access_token, id)), id }).toEqual({ ...NOT_FOUND, id })
+      }
+      expect(store.comments).toEqual(before)
+    })
+
+    it('cannot change a status or any other field: such an edit is refused whole', async () => {
+      const session = await signIn()
+      const own = (await post(session.access_token, { content: 'Mine', articleId: ARTICLE })).body as Comment
+      const before = db.statements.length
+      for (const body of [
+        { content: 'Edited', status: 'pending' },
+        { status: 'spam' },
+        { content: 'Edited', readerId: UNKNOWN },
+        { content: 'Edited', parentId: UNKNOWN },
+        { content: 'Edited', articleId: OTHER_ARTICLE },
+        { content: 'Edited', createdAt: '2020-01-01T00:00:00.000Z' },
+        { content: '' },
+        { content: '   ' },
+        { content: 'x'.repeat(3001) },
+        { content: 42 },
+        {},
+      ]) {
+        expect({ status: (await patch(session.access_token, own.id, body)).status, body }).toMatchObject({ status: 400 })
+      }
+      expect((await patch(session.access_token, 'not-a-uuid', { content: 'Edited' })).status).toBe(400)
+      expect((await remove(session.access_token, 'not-a-uuid')).status).toBe(400)
+      // Only the guard's reader lookups ran: no comment statement at all.
+      expect(db.statements.slice(before).every(statement => statement.sql.includes('WHERE r.id = $1'))).toBe(true)
+      expect(store.comments[0]).toMatchObject({ content: 'Mine', status: 'approved' })
+
+      expect((await patch(session.access_token, own.id, { content: 'x'.repeat(3000) })).status).toBe(200)
+    })
+
+    it.each(['rejected', 'spam', 'pending'] as const)(
+      'cannot edit or delete their own %s comment, so a moderator\'s decision stays on record',
+      async status => {
+        const session = await signIn()
+        const own = (await post(session.access_token, { content: 'Mine', articleId: ARTICLE })).body as Comment
+        await http().put('/comments/' + own.id).auth(await accountToken(ADMIN), { type: 'bearer' }).send({ status }).expect(200)
+
+        expect(answer(await patch(session.access_token, own.id, { content: 'Reworded' }))).toEqual(NOT_FOUND)
+        expect(answer(await remove(session.access_token, own.id))).toEqual(NOT_FOUND)
+        expect(store.comments).toHaveLength(1)
+        expect(store.comments[0]).toMatchObject({ content: 'Mine', status })
+      }
+    )
+
+    it('works from a second session of the same reader', async () => {
+      const first = await signIn('Ada Reader', READER_EMAIL, 'firebase-uid-two-devices')
+      const own = (await post(first.access_token, { content: 'From the laptop', articleId: ARTICLE })).body as Comment
+      const second = await signIn('Ada Reader', READER_EMAIL, 'firebase-uid-two-devices')
+      expect(second.reader.id).toBe(first.reader.id)
+      expect(db.sessions).toHaveLength(2)
+
+      const edited = await patch(second.access_token, own.id, { content: 'From the phone' })
+      expect(edited.status).toBe(200)
+      expect(edited.body.user.id).toBe(first.reader.id)
+      expect((await remove(second.access_token, own.id)).status).toBe(204)
+      expect(store.comments).toHaveLength(0)
+    })
+
+    it('is refused the 21st edit or delete in a minute with Retry-After, while posting and other readers go on', async () => {
+      const service = app.get(CommentsService)
+      let clock = Date.now()
+      service.now = () => clock
+      const busy = await signIn('Busy Reader', 'busy@example.com')
+      const calm = await signIn('Calm Reader', 'calm@example.com')
+      const own = (await post(busy.access_token, { content: 'Mine', articleId: ARTICLE })).body as Comment
+      const calmOwn = (await post(calm.access_token, { content: 'Calm', articleId: ARTICLE })).body as Comment
+      const spare = (await post(busy.access_token, { content: 'Spare', articleId: ARTICLE })).body as Comment
+
+      // Edits and deletes count together, refused ones too.
+      for (let n = 1; n <= 18; n += 1) {
+        expect((await patch(busy.access_token, own.id, { content: `Edit ${n}` })).status).toBe(200)
+        clock += 1000
+      }
+      expect((await remove(busy.access_token, spare.id)).status).toBe(204)
+      expect((await remove(busy.access_token, UNKNOWN)).status).toBe(404)
+
+      const refusedEdit = await patch(busy.access_token, own.id, { content: 'Edit 21' })
+      expect(refusedEdit.status).toBe(429)
+      expect(refusedEdit.body).toMatchObject({ code: 'READER_COMMENT_RATE_LIMITED', statusCode: 429 })
+      // The oldest change was 18 seconds ago.
+      expect(refusedEdit.headers['retry-after']).toBe('42')
+      const refusedDelete = await remove(busy.access_token, own.id)
+      expect(refusedDelete.status).toBe(429)
+      expect(refusedDelete.headers['retry-after']).toBe('42')
+      expect(store.comments.find(entry => entry.id === own.id)?.content).toBe('Edit 18')
+
+      // The posting limit is another count, and another reader has their own.
+      expect((await post(busy.access_token, { content: 'Still posting', articleId: ARTICLE })).status).toBe(201)
+      expect((await patch(calm.access_token, calmOwn.id, { content: 'Unaffected' })).status).toBe(200)
+
+      clock += 42_000
+      expect((await patch(busy.access_token, own.id, { content: 'After the wait' })).status).toBe(200)
+    })
+  })
+
   describe('reader and CMS identities do not cross', () => {
     it('refuses reader-comments without a session: no token, an expired token, a reader who is gone', async () => {
       const session = await signIn()
@@ -321,6 +494,23 @@ describe('Reader comments HTTP boundaries', () => {
         const response = await post(await accountToken(account), { content: 'As staff', articleId: ARTICLE })
         expect({ status: response.status, code: response.body.code }).toEqual({ status: 401, code: 'READER_AUTH_REQUIRED' })
       }
+      // Edit and delete as well: not even an admin, not even on the account's own comment.
+      const reader = await signIn('Plain Reader', 'plain@example.com')
+      const readers = (await post(reader.access_token, { content: 'A reader wrote this', articleId: ARTICLE })).body as Comment
+      const accounts = store.add({ content: 'From the studio', user_id: WRITER.id, article_id: ARTICLE })
+      for (const account of [ADMIN, WRITER, READER_ACCOUNT]) {
+        const token = await accountToken(account)
+        for (const id of [readers.id, accounts.id]) {
+          for (const response of [await patch(token, id, { content: 'As staff' }), await remove(token, id)]) {
+            expect({ status: response.status, code: response.body.code }).toEqual({ status: 401, code: 'READER_AUTH_REQUIRED' })
+          }
+        }
+      }
+      for (const response of [await patch(undefined, readers.id, { content: 'Nobody' }), await remove(undefined, readers.id)]) {
+        expect({ status: response.status, code: response.body.code }).toEqual({ status: 401, code: 'READER_AUTH_REQUIRED' })
+      }
+      expect(store.comments.map(entry => entry.content)).toEqual(['A reader wrote this', 'From the studio'])
+      store.comments = []
       // A reader token minted for the CMS audience is still a CMS token.
       const session = await signIn()
       const wrongAudience = await platformToken({ role: 'reader' }, session.reader.id, 'blich-api')

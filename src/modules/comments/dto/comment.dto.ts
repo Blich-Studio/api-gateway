@@ -102,3 +102,10 @@ export const ReaderCommentSchema = z
     message: 'Either articleId or projectId must be provided, but not both',
   })
 export class ReaderCommentDto extends createZodDto(ReaderCommentSchema) {}
+
+// What a reader may send to change their own comment: the text and nothing else.
+// A status, an author or any other field is refused, not ignored.
+export const ReaderCommentEditSchema = z.strictObject({
+  content: z.string().trim().min(1).max(READER_COMMENT_MAX_LENGTH),
+})
+export class ReaderCommentEditDto extends createZodDto(ReaderCommentEditSchema) {}

@@ -7,6 +7,7 @@ import {
   BadRequestException,
 } from '@nestjs/common'
 import {
+  CommentNotFoundError,
   CommentParentInvalidError,
   CommentTargetNotFoundError,
   ReaderCommentRateLimitedError,
@@ -24,6 +25,11 @@ import {
 /** A reader may store this many comments and replies together in any window. */
 export const READER_COMMENT_LIMIT = 8
 export const READER_COMMENT_WINDOW_SECONDS = 60
+
+/** A reader may edit and delete this many times together in any window. */
+export const READER_COMMENT_CHANGE_LIMIT = 20
+export const READER_COMMENT_CHANGE_WINDOW_MS = 60_000
+const CHANGE_SWEEP_THRESHOLD = 10_000
 
 interface CommentRow {
   id: string
@@ -84,6 +90,14 @@ function toResponse(row: CommentRow, isLiked: boolean): CommentResponse {
 
 @Injectable()
 export class CommentsService {
+  // Edits and deletes per reader, kept in memory: nothing stored says that an
+  // edit or a delete happened, so there is nothing in the database to count.
+  // Note: per gateway instance. A reader can only touch their own comments, so
+  // going over it on several instances does little harm.
+  private readonly changes = new Map<string, number[]>()
+  /** The limiter's clock; replaced in specs. */
+  now: () => number = Date.now
+
   constructor(@Inject(POSTGRES_CLIENT) private readonly db: PostgresClient) {}
 
   /**
@@ -144,6 +158,62 @@ export class CommentsService {
     }
 
     return this.findById(inserted.rows[0].id as string)
+  }
+
+  /**
+   * Changes the text of a reader's own comment, and nothing else. The owner is
+   * checked in the statement that writes. A comment that is missing, someone
+   * else's, not approved or no longer shown gets one answer.
+   */
+  async updateForReader(readerId: string, id: string, content: string): Promise<CommentResponse> {
+    this.countReaderChange(readerId)
+    const updated = await this.db.query(
+      `UPDATE comments c SET content = $1
+       WHERE c.id = $2 AND c.reader_id = $3 AND c.status = 'approved'
+         AND ${commentVisibility('c', 'NULL::uuid')}
+       RETURNING c.id`,
+      [content, id, readerId]
+    )
+    if (updated.rows.length === 0) throw new CommentNotFoundError()
+    return this.findById(id).catch((error: unknown) => {
+      // Removed or hidden between the write and the read.
+      if (error instanceof NotFoundException) throw new CommentNotFoundError()
+      throw error
+    })
+  }
+
+  /**
+   * Deletes a reader's own approved comment. The replies under it go with it,
+   * other people's too (`parent_id ... ON DELETE CASCADE`).
+   */
+  async deleteForReader(readerId: string, id: string): Promise<void> {
+    this.countReaderChange(readerId)
+    const deleted = await this.db.query(
+      `DELETE FROM comments WHERE id = $1 AND reader_id = $2 AND status = 'approved' RETURNING id`,
+      [id, readerId]
+    )
+    if (deleted.rows.length === 0) throw new CommentNotFoundError()
+  }
+
+  /** Counts one edit or delete, refused or not; throws once the reader is over the limit. */
+  private countReaderChange(readerId: string): void {
+    const now = this.now()
+    const recent = (this.changes.get(readerId) ?? []).filter(
+      at => now - at < READER_COMMENT_CHANGE_WINDOW_MS
+    )
+    if (recent.length >= READER_COMMENT_CHANGE_LIMIT) {
+      this.changes.set(readerId, recent)
+      const waitMs = recent[0] + READER_COMMENT_CHANGE_WINDOW_MS - now
+      throw new ReaderCommentRateLimitedError(Math.max(1, Math.ceil(waitMs / 1000)))
+    }
+    recent.push(now)
+    this.changes.set(readerId, recent)
+
+    if (this.changes.size > CHANGE_SWEEP_THRESHOLD) {
+      for (const [key, times] of this.changes) {
+        if (times.every(at => now - at >= READER_COMMENT_CHANGE_WINDOW_MS)) this.changes.delete(key)
+      }
+    }
   }
 
   /**

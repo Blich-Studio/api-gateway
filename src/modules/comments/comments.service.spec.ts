@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { CommentsService } from './comments.service'
-import { CommentQuerySchema, CreateCommentSchema, CommentResponseSchema, ReaderCommentSchema } from './dto/comment.dto'
+import { CommentsService, READER_COMMENT_CHANGE_LIMIT } from './comments.service'
+import { CommentQuerySchema, CreateCommentSchema, CommentResponseSchema, ReaderCommentEditSchema, ReaderCommentSchema } from './dto/comment.dto'
 import type { PostgresClient } from '../database/postgres.module'
 const id = '11111111-1111-4111-8111-111111111111'
 const projectId = '22222222-2222-4222-8222-222222222222'
@@ -172,6 +172,93 @@ describe('a reader writes a comment', () => {
       { content: 'x', articleId: id, readerId }, { content: 'x', articleId: id, userId: id },
       { content: 'x', articleId: id, status: 'approved' }, { content: 'x', articleId: id, name: 'Guest', email: 'g@example.test' },
       { content: 42, articleId: id },
+    ]) expect(ok(bad), JSON.stringify(bad)).toBe(false)
+  })
+})
+
+describe('a reader changes their own comment', () => {
+  const readerId = '33333333-3333-4333-8333-333333333333'
+  const writes = () => query.mock.calls.filter(([sql]) => /^(UPDATE|DELETE)/.test((sql as string).trimStart()))
+  const answers = (written: unknown[]) =>
+    query.mockImplementation(async (sql: string) => {
+      if (/^(UPDATE|DELETE)/.test(sql.trimStart())) return { rows: written }
+      if (sql.includes('FROM likes') || sql.includes('c.parent_id =')) return { rows: [] }
+      return { rows: [{ ...row, user_id: null, reader_id: readerId, content: 'Edited' }] }
+    })
+
+  it('edits in one statement that names the owner and the status, and sets the text only', async () => {
+    answers([{ id }])
+    const result = await service.updateForReader(readerId, id, 'Edited')
+    expect(result).toMatchObject({ id, content: 'Edited', user: { id: readerId } })
+    expect(writes()).toHaveLength(1)
+    const [sql, params] = writes()[0]
+    expect(sql).toContain('UPDATE comments c SET content = $1')
+    expect(sql).toContain("c.id = $2 AND c.reader_id = $3 AND c.status = 'approved'")
+    expect((sql as string).split('WHERE')[0]).not.toMatch(/status|reader_id|user_id|parent_id|created_at|article_id|project_id/)
+    expect(params).toEqual(['Edited', id, readerId])
+    // No look before the write: the first statement is the write.
+    expect(query.mock.calls[0][0]).toBe(sql)
+  })
+  it('deletes in one statement that names the owner and the status', async () => {
+    answers([{ id }])
+    await expect(service.deleteForReader(readerId, id)).resolves.toBeUndefined()
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(query.mock.calls[0][0]).toContain("DELETE FROM comments WHERE id = $1 AND reader_id = $2 AND status = 'approved'")
+    expect(query.mock.calls[0][1]).toEqual([id, readerId])
+  })
+  it('gives one answer when nothing was written: missing, not theirs, not approved', async () => {
+    answers([])
+    await expect(service.updateForReader(readerId, id, 'Edited')).rejects.toMatchObject({ code: 'COMMENT_NOT_FOUND', status: 404 })
+    await expect(service.deleteForReader(readerId, id)).rejects.toMatchObject({ code: 'COMMENT_NOT_FOUND', status: 404 })
+    expect(query).toHaveBeenCalledTimes(2)
+  })
+  it('gives the same answer when the comment goes between the edit and the read, and passes other failures on', async () => {
+    query.mockImplementation(async (sql: string) => ({ rows: sql.trimStart().startsWith('UPDATE') ? [{ id }] : [] }))
+    await expect(service.updateForReader(readerId, id, 'Edited')).rejects.toMatchObject({ code: 'COMMENT_NOT_FOUND' })
+    const lost = new Error('connection lost')
+    query.mockImplementation(async (sql: string) => {
+      if (sql.trimStart().startsWith('UPDATE')) return { rows: [{ id }] }
+      throw lost
+    })
+    await expect(service.updateForReader(readerId, id, 'Edited')).rejects.toBe(lost)
+  })
+  it('counts edits and deletes together per reader and refuses the next with the wait', async () => {
+    answers([{ id }])
+    let clock = 1_000_000
+    service.now = () => clock
+    for (let n = 1; n <= READER_COMMENT_CHANGE_LIMIT; n += 1) {
+      await (n % 2 ? service.updateForReader(readerId, id, 'Edited') : service.deleteForReader(readerId, id))
+      clock += 500
+    }
+    const before = query.mock.calls.length
+    await expect(service.updateForReader(readerId, id, 'Edited')).rejects.toMatchObject({ code: 'READER_COMMENT_RATE_LIMITED', status: 429, retryAfterSeconds: 50 })
+    await expect(service.deleteForReader(readerId, id)).rejects.toMatchObject({ code: 'READER_COMMENT_RATE_LIMITED', retryAfterSeconds: 50 })
+    expect(query.mock.calls).toHaveLength(before)
+    // Another reader has their own count.
+    await expect(service.deleteForReader(projectId, id)).resolves.toBeUndefined()
+    clock += 49_999
+    await expect(service.deleteForReader(readerId, id)).rejects.toMatchObject({ retryAfterSeconds: 1 })
+    clock += 1
+    await expect(service.deleteForReader(readerId, id)).resolves.toBeUndefined()
+  })
+  it('forgets readers whose changes are all older than the window', async () => {
+    answers([{ id }])
+    let clock = 0
+    service.now = () => clock
+    const changes = (service as unknown as { changes: Map<string, number[]> }).changes
+    for (let n = 0; n <= 10_000; n += 1) changes.set(`reader-${n}`, [0])
+    clock = 60_000
+    await service.deleteForReader(readerId, id)
+    expect([...changes.keys()]).toEqual([readerId])
+  })
+  it('accepts the text and nothing else', () => {
+    const ok = (input: unknown) => ReaderCommentEditSchema.safeParse(input).success
+    expect(ReaderCommentEditSchema.parse({ content: '  a  ' })).toEqual({ content: 'a' })
+    expect(ok({ content: 'x'.repeat(3000) })).toBe(true)
+    for (const bad of [
+      {}, { content: '' }, { content: '   ' }, { content: 'x'.repeat(3001) }, { content: 42 },
+      { content: 'x', status: 'approved' }, { status: 'spam' }, { content: 'x', readerId },
+      { content: 'x', parentId: id }, { content: 'x', articleId: id },
     ]) expect(ok(bad), JSON.stringify(bad)).toBe(false)
   })
 })

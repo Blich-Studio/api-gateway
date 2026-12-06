@@ -242,6 +242,15 @@ export class CommentParentInvalidError extends AppError {
   }
 }
 
+// One answer for a comment that does not exist, is not the reader's, or is not
+// approved: the gateway does not say which. An edit also gets it when the
+// article or project is no longer published; a delete does not.
+export class CommentNotFoundError extends AppError {
+  constructor(message = 'The comment was not found') {
+    super('COMMENT_NOT_FOUND', message, HttpStatus.NOT_FOUND)
+  }
+}
+
 export class ReaderCommentRateLimitedError extends AppError {
   constructor(
     public readonly retryAfterSeconds: number,
