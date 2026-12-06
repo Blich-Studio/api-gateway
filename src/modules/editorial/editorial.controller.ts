@@ -11,6 +11,7 @@ import {
   Put,
   UseGuards,
 } from '@nestjs/common'
+import { SkipThrottle } from '@nestjs/throttler'
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard'
 import { RolesGuard } from '../auth/guards/roles.guard'
 import { Roles } from '../auth/decorators/roles.decorator'
@@ -21,6 +22,10 @@ enum Section {
   Projects = 'projects',
 }
 
+// Not counted by the address-keyed limit: the website's server reads these
+// for every visitor and arrives as one caller, so a busy minute, or one
+// scanner, would use up the limit and take the content away from everyone.
+@SkipThrottle()
 @Controller('public-content')
 export class PublicContentController {
   constructor(private readonly editorial: EditorialService) {}

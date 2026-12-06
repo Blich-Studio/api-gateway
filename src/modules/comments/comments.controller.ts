@@ -1,3 +1,4 @@
+import { SkipThrottle } from '@nestjs/throttler'
 import {
   Controller,
   Get,
@@ -42,7 +43,10 @@ export class CommentsController {
     @Inject(POSTGRES_CLIENT) private readonly db: PostgresClient
   ) {}
 
+  // Not counted by the address-keyed limit, for the same reason as the public
+  // content reads: the website reads this list for every visitor as one caller.
   @Get()
+  @SkipThrottle()
   @UseGuards(OptionalJwtAuthGuard)
   @ApiOperation({ summary: 'Get all comments' })
   @ApiResponse({ status: 200, description: 'Returns paginated comments' })
