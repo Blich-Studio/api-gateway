@@ -680,6 +680,220 @@ describe('Reader comments HTTP boundaries', () => {
     })
   })
 
+  describe('the admin moderation list', () => {
+    interface Row {
+      id: string
+      content: string
+      status: string
+      createdAt: string
+      parentId: string | null
+      articleId: string | null
+      projectId: string | null
+      author: { kind: string; displayName: string; avatarUrl: string | null; isStaff: boolean }
+    }
+    const moderation = (token: string | undefined, query = '') => {
+      const call = http().get('/comments/moderation' + query)
+      if (token) call.auth(token, { type: 'bearer' })
+      return call.then(seen)
+    }
+    const rows = async (query = '') => {
+      const response = await moderation(await accountToken(ADMIN), query)
+      expect(response.status).toBe(200)
+      return response.body as { data: Row[]; meta: Record<string, unknown> }
+    }
+    const setStatus = (token: string, id: string, status: string) =>
+      http().put('/comments/' + id).auth(token, { type: 'bearer' }).send({ status }).then(seen)
+
+    it('lists comments and replies alike as one flat list, newest first, with the author kind', async () => {
+      const writer = db.users.find(user => user.id === WRITER.id) as UserRecord
+      Object.assign(writer, { display_name: 'Wendy Writer', avatar_url: 'https://img.example/wendy.png' })
+      const plain = await signIn('Plain Reader', 'plain@example.com')
+      const staff = await signIn('Ada Staff', READER_EMAIL)
+      const guest = store.add({ content: 'Guest words', guest_name: 'Guest Name', guest_email: GUEST_EMAIL, project_id: PROJECT_ID })
+      const top = (await post(plain.access_token, { content: 'Reader words', articleId: ARTICLE })).body as Comment
+      const reply = (await post(staff.access_token, { content: 'Staff reply', articleId: ARTICLE, parentId: top.id })).body as Comment
+      const account = store.add({ content: 'From the studio', user_id: WRITER.id, article_id: ARTICLE, parent_id: top.id })
+      const old = store.add({ content: 'From before', user_id: READER_ACCOUNT.id, article_id: ARTICLE })
+
+      const page = await rows('?status=approved&page=1&limit=20')
+      expect(page.data.map(row => row.content)).toEqual([
+        'From before',
+        'From the studio',
+        'Staff reply',
+        'Reader words',
+        'Guest words',
+      ])
+      expect(page.meta).toEqual({ page: 1, limit: 20, total: 5, totalPages: 1, hasNext: false, hasPrev: false })
+      expect(page.data[4]).toEqual({
+        id: guest.id,
+        content: 'Guest words',
+        status: 'approved',
+        createdAt: guest.created_at.toISOString(),
+        parentId: null,
+        articleId: null,
+        projectId: PROJECT_ID,
+        author: { kind: 'guest', displayName: 'Guest Name', avatarUrl: null, isStaff: false },
+      })
+      expect(page.data[3]).toMatchObject({
+        id: top.id,
+        parentId: null,
+        articleId: ARTICLE,
+        projectId: null,
+        author: { kind: 'reader', displayName: 'Plain Reader', avatarUrl: 'https://img.example/ada.png', isStaff: false },
+      })
+      expect(page.data[2]).toMatchObject({
+        id: reply.id,
+        parentId: top.id,
+        author: { kind: 'reader', displayName: 'Ada Staff', isStaff: true },
+      })
+      expect(page.data[1]).toMatchObject({
+        id: account.id,
+        parentId: top.id,
+        author: { kind: 'account', displayName: 'Wendy Writer', avatarUrl: 'https://img.example/wendy.png', isStaff: true },
+      })
+      expect(page.data[0]).toMatchObject({ id: old.id, author: { kind: 'account', isStaff: false } })
+
+      // Each row says exactly this much, and about the author name, avatar, kind and marker only.
+      for (const row of page.data) {
+        expect(Object.keys(row).sort()).toEqual(['articleId', 'author', 'content', 'createdAt', 'id', 'parentId', 'projectId', 'status'])
+        expect(Object.keys(row.author).sort()).toEqual(['avatarUrl', 'displayName', 'isStaff', 'kind'])
+      }
+      // No email, no Firebase id, no staff link, and no author id of any kind.
+      const text = JSON.stringify(page).toLowerCase()
+      for (const secret of [...PRIVATE, ADMIN.email, READER_EMAIL, GUEST_EMAIL, WRITER.email, ADMIN.id, WRITER.id, plain.reader.id, staff.reader.id]) {
+        expect(text, secret).not.toContain(secret.toLowerCase())
+      }
+    })
+
+    it('filters by status, lists every status without one, and pages at the size asked for', async () => {
+      for (let n = 1; n <= 21; n += 1) {
+        store.add({ content: `c${n}`, guest_name: 'Guest', guest_email: GUEST_EMAIL, article_id: ARTICLE, status: 'pending' })
+      }
+      store.add({ content: 'Junk', guest_name: 'Guest', guest_email: GUEST_EMAIL, article_id: ARTICLE, status: 'spam' })
+      // A comment on a draft is listed too: the list is not the public page.
+      store.add({ content: 'On a draft', user_id: WRITER.id, article_id: DRAFT_ARTICLE, status: 'rejected' })
+
+      const first = await rows('?status=pending')
+      expect(first.data).toHaveLength(20)
+      expect(first.data[0].content).toBe('c21')
+      expect(first.meta).toMatchObject({ page: 1, limit: 20, total: 21, totalPages: 2, hasNext: true, hasPrev: false })
+      const second = await rows('?status=pending&page=2')
+      expect(second.data.map(row => row.content)).toEqual(['c1'])
+      expect(second.meta).toMatchObject({ hasNext: false, hasPrev: true })
+      expect((await rows('?status=pending&limit=100')).data).toHaveLength(21)
+
+      expect((await rows('?status=spam')).data.map(row => row.content)).toEqual(['Junk'])
+      expect((await rows('?status=rejected')).data.map(row => row.content)).toEqual(['On a draft'])
+      expect((await rows('?status=approved')).data).toEqual([])
+      expect((await rows('?limit=100')).meta).toMatchObject({ total: 23 })
+    })
+
+    it('is for a verified admin only: 403 for a writer and a reader-role account, 401 for a reader token or none', async () => {
+      store.add({ content: 'Guest words', guest_name: 'Guest', guest_email: GUEST_EMAIL, article_id: ARTICLE })
+      const session = await signIn()
+      const before = db.statements.length
+      const refused: [string, string | undefined, number][] = [
+        ['a writer', await accountToken(WRITER), 403],
+        ['a reader-role account', await accountToken(READER_ACCOUNT), 403],
+        ['a reader token', session.access_token, 401],
+        ['a malformed token', 'malformed', 401],
+        ['no token', undefined, 401],
+      ]
+      for (const [who, token, status] of refused) {
+        const response = await moderation(token, '?status=approved')
+        expect({ who, status: response.status }).toEqual({ who, status })
+        expect(response.body).not.toHaveProperty('data')
+      }
+      // Nothing was read from the comments for any of them.
+      expect(db.statements.slice(before).some(statement => statement.sql.includes('FROM comments'))).toBe(false)
+
+      // An admin whose account is no longer verified, or no longer an admin, is turned away at once.
+      const admin = await accountToken(ADMIN)
+      expect((await moderation(admin)).status).toBe(200)
+      const account = db.users.find(user => user.id === ADMIN.id) as UserRecord
+      account.is_verified = false
+      expect((await moderation(admin)).status).toBe(403)
+      account.is_verified = true
+      account.role = 'writer'
+      expect((await moderation(admin)).status).toBe(403)
+    })
+
+    it('refuses a bad query with 400 before anything is read', async () => {
+      const admin = await accountToken(ADMIN)
+      const before = db.statements.length
+      for (const query of [
+        '?status=published',
+        '?status=',
+        '?status=approved&status=spam',
+        '?limit=101',
+        '?limit=0',
+        '?limit=abc',
+        '?page=0',
+        '?page=1.5',
+        '?articleId=' + ARTICLE,
+        '?userId=' + ADMIN.id,
+      ]) {
+        const response = await moderation(admin, query)
+        expect({ query, status: response.status }).toEqual({ query, status: 400 })
+      }
+      expect(db.statements.slice(before).some(statement => statement.sql.includes('FROM comments'))).toBe(false)
+    })
+
+    it.each(['rejected', 'spam'] as const)(
+      "takes a reader's reply marked %s off the public page and lists it under that status",
+      async status => {
+        const session = await signIn()
+        const top = (await post(session.access_token, { content: 'Top', articleId: ARTICLE })).body as Comment
+        const reply = (await post(session.access_token, { content: 'Reply', articleId: ARTICLE, parentId: top.id })).body as Comment
+        const admin = await accountToken(ADMIN)
+
+        expect((await setStatus(admin, reply.id, status)).status).toBe(200)
+        const page = await listOf('articleId=' + ARTICLE)
+        expect(page.data.map(entry => entry.content)).toEqual(['Top'])
+        expect(page.data[0].replies).toEqual([])
+        expect((await http().get('/comments/' + reply.id)).status).toBe(404)
+        expect((await rows('?status=' + status)).data).toMatchObject([
+          { id: reply.id, parentId: top.id, status, author: { kind: 'reader' } },
+        ])
+        expect((await rows('?status=approved')).data.map(row => row.id)).toEqual([top.id])
+
+        // A reply stays in the CMS list when its parent is the one taken down.
+        expect((await setStatus(admin, reply.id, 'approved')).status).toBe(200)
+        expect((await setStatus(admin, top.id, status)).status).toBe(200)
+        expect((await listOf('articleId=' + ARTICLE)).data).toEqual([])
+        expect((await rows('?status=approved')).data.map(row => row.id)).toEqual([reply.id])
+        expect((await rows('?status=' + status)).data.map(row => row.id)).toEqual([top.id])
+      }
+    )
+
+    it("refuses a writer's and a reader-role account's status change with 403, the status staying", async () => {
+      const session = await signIn()
+      const readers = (await post(session.access_token, { content: 'A reader wrote this', articleId: ARTICLE })).body as Comment
+      const own = store.add({ content: 'From the studio', user_id: WRITER.id, article_id: ARTICLE })
+      const held = store.add({ content: 'Held', guest_name: 'Guest', guest_email: GUEST_EMAIL, article_id: ARTICLE, status: 'pending' })
+
+      for (const account of [WRITER, READER_ACCOUNT]) {
+        const token = await accountToken(account)
+        for (const [id, status] of [[readers.id, 'spam'], [readers.id, 'rejected'], [own.id, 'rejected'], [held.id, 'approved']]) {
+          const response = await setStatus(token, id, status)
+          expect({ role: account.role, id, status: response.status }).toEqual({ role: account.role, id, status: 403 })
+        }
+      }
+      // A writer cannot slip a status in beside an edit of their own text either.
+      const mixed = await http()
+        .put('/comments/' + own.id)
+        .auth(await accountToken(WRITER), { type: 'bearer' })
+        .send({ content: 'Edited', status: 'spam' })
+      expect(mixed.status).toBe(403)
+      expect(store.comments.map(entry => [entry.content, entry.status])).toEqual([
+        ['A reader wrote this', 'approved'],
+        ['From the studio', 'approved'],
+        ['Held', 'pending'],
+      ])
+      expect((await setStatus(await accountToken(ADMIN), readers.id, 'bogus')).status).toBe(400)
+    })
+  })
+
   it('never shows an email, a Firebase id, the staff link or the linked account in any response', async () => {
     const staff = await signIn('Ada Staff', READER_EMAIL, 'firebase-uid-private')
     const plain = await signIn('Plain Reader', 'plain@example.com')
@@ -697,9 +911,11 @@ describe('Reader comments HTTP boundaries', () => {
     const page = await listOf('articleId=' + ARTICLE)
     seen(await http().get('/comments/' + top.body.id).expect(200))
     seen(await http().get('/comments?status=approved').auth(await accountToken(ADMIN), { type: 'bearer' }).expect(200))
+    const moderated = seen(await http().get('/comments/moderation').auth(await accountToken(ADMIN), { type: 'bearer' }).expect(200))
+    expect(moderated.body.data).toHaveLength(4)
 
     expect(page.data).toHaveLength(3)
-    expect(bodies.length).toBeGreaterThanOrEqual(9)
+    expect(bodies.length).toBeGreaterThanOrEqual(10)
     const text = JSON.stringify(bodies)
     for (const secret of [...PRIVATE, 'firebase-uid-private', ADMIN.email, READER_EMAIL, GUEST_EMAIL]) {
       expect(text.toLowerCase(), secret).not.toContain(secret.toLowerCase())

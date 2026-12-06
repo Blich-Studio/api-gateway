@@ -18,7 +18,12 @@ import { RolesGuard } from '../auth/guards/roles.guard'
 import { Roles } from '../auth/decorators/roles.decorator'
 import { CurrentUser } from '../auth/decorators/current-user.decorator'
 import { CommentsService } from './comments.service'
-import { CreateCommentDto, UpdateCommentDto, CommentQueryDto } from './dto/comment.dto'
+import {
+  CreateCommentDto,
+  UpdateCommentDto,
+  CommentQueryDto,
+  ModerationQueryDto,
+} from './dto/comment.dto'
 import { POSTGRES_CLIENT, type PostgresClient } from '../database/postgres.module'
 
 interface AuthUser {
@@ -43,6 +48,18 @@ export class CommentsController {
   @ApiResponse({ status: 200, description: 'Returns paginated comments' })
   async findAll(@Query() query: CommentQueryDto, @CurrentUser() user?: AuthUser) {
     return this.commentsService.findAll(query, user?.userId)
+  }
+
+  // Note: declared before `:id`, or `moderation` would be read as a comment id.
+  @Get('moderation')
+  @Roles('admin')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'List every comment and reply for moderation (admin only)' })
+  @ApiResponse({ status: 200, description: 'Returns a flat, paginated list with the author kind' })
+  @ApiResponse({ status: 403, description: 'Forbidden - admin only' })
+  async findForModeration(@Query() query: ModerationQueryDto) {
+    return this.commentsService.findForModeration(query)
   }
 
   @Get(':id')

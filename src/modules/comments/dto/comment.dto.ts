@@ -85,6 +85,36 @@ export const PaginationMetaSchema = z.object({
   hasPrev: z.boolean(),
 })
 
+// The admin moderation list: flat (replies are rows of their own, with
+// `parentId`), and the only response that says what kind of author wrote a
+// comment. Unknown query fields are refused.
+const CommentStatusSchema = z.enum(['pending', 'approved', 'rejected', 'spam'])
+export const ModerationQuerySchema = z.strictObject({
+  status: CommentStatusSchema.optional(),
+  page: z.coerce.number().int().positive().default(1),
+  limit: z.coerce.number().int().positive().max(100).default(20),
+})
+export class ModerationQueryDto extends createZodDto(ModerationQuerySchema) {}
+
+export const ModerationCommentSchema = z.strictObject({
+  id: z.string().uuid(),
+  content: z.string(),
+  status: CommentStatusSchema,
+  createdAt: z.string().datetime(),
+  parentId: z.string().uuid().nullable(),
+  articleId: z.string().uuid().nullable(),
+  projectId: z.string().uuid().nullable(),
+  // Name and avatar only: no id, no email, nothing of the staff link.
+  author: z.strictObject({
+    kind: z.enum(['account', 'reader', 'guest']),
+    displayName: z.string(),
+    avatarUrl: z.string().nullable(),
+    isStaff: z.boolean(),
+  }),
+})
+export class ModerationCommentDto extends createZodDto(ModerationCommentSchema) {}
+export type ModerationCommentResponse = z.infer<typeof ModerationCommentSchema>
+
 export type CommentResponse = z.infer<typeof CommentResponseSchema>
 export type PaginationMeta = z.infer<typeof PaginationMetaSchema>
 

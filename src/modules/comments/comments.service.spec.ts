@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { CommentsService, READER_COMMENT_CHANGE_LIMIT } from './comments.service'
-import { CommentQuerySchema, CreateCommentSchema, CommentResponseSchema, ReaderCommentEditSchema, ReaderCommentSchema } from './dto/comment.dto'
+import { CommentQuerySchema, CreateCommentSchema, CommentResponseSchema, ModerationCommentSchema, ModerationQuerySchema, ReaderCommentEditSchema, ReaderCommentSchema } from './dto/comment.dto'
 import type { PostgresClient } from '../database/postgres.module'
 const id = '11111111-1111-4111-8111-111111111111'
 const projectId = '22222222-2222-4222-8222-222222222222'
@@ -270,3 +270,66 @@ describe('a CMS account replies', () => {
   })
 })
 
+
+describe('the admin moderation list', () => {
+  const readerId = '33333333-3333-4333-8333-333333333333'
+  const rows = [
+    { ...row, id: projectId, parent_id: id, user_id: null, reader_id: readerId, author_name: 'Ada', author_avatar_url: 'https://img.example/a.png', status: 'rejected' },
+    { ...row, user_id: null, reader_id: null, author_name: 'Guest Name', article_id: null, project_id: projectId },
+    { ...row, author_name: 'Wendy', author_is_staff: true },
+  ]
+  const answers = (total: number, list: unknown[] = rows) =>
+    query.mockImplementation(async (sql: string) => ({ rows: sql.includes('COUNT(*)') ? [{ total: String(total) }] : list }))
+
+  it('maps each row to its kind from the author column that is set, with the name, avatar and marker only', async () => {
+    answers(3)
+    const result = await service.findForModeration(ModerationQuerySchema.parse({ status: 'approved' }))
+    expect(result.data).toEqual([
+      { id: projectId, content: 'Useful comment', status: 'rejected', createdAt: '2026-01-01T00:00:00.000Z', parentId: id, articleId: id, projectId: null, author: { kind: 'reader', displayName: 'Ada', avatarUrl: 'https://img.example/a.png', isStaff: false } },
+      { id, content: 'Useful comment', status: 'approved', createdAt: '2026-01-01T00:00:00.000Z', parentId: null, articleId: null, projectId, author: { kind: 'guest', displayName: 'Guest Name', avatarUrl: null, isStaff: false } },
+      { id, content: 'Useful comment', status: 'approved', createdAt: '2026-01-01T00:00:00.000Z', parentId: null, articleId: id, projectId: null, author: { kind: 'account', displayName: 'Wendy', avatarUrl: null, isStaff: true } },
+    ])
+    for (const entry of result.data) expect(ModerationCommentSchema.parse(entry)).toEqual(entry)
+    expect(result.meta).toEqual({ page: 1, limit: 20, total: 3, totalPages: 1, hasNext: false, hasPrev: false })
+  })
+
+  it('reads flat through the shared author select: status and paging as parameters, newest first, replies not left out', async () => {
+    answers(45)
+    const result = await service.findForModeration(ModerationQuerySchema.parse({ status: 'spam', page: '2', limit: '20' }))
+    expect(result.meta).toEqual({ page: 2, limit: 20, total: 45, totalPages: 3, hasNext: true, hasPrev: true })
+    expect(query).toHaveBeenCalledTimes(2)
+    const [[countSql, countParams], [sql, params]] = query.mock.calls as [string, unknown[]][]
+    expect(countSql).toContain('FROM comments c WHERE c.status = $1')
+    expect(countParams).toEqual(['spam'])
+    expect(params).toEqual(['spam', 20, 20])
+    expect(sql).toContain('WHERE c.status = $1')
+    expect(sql).toContain('ORDER BY c.created_at DESC, c.id DESC')
+    expect(sql).toContain('LIMIT $2 OFFSET $3')
+    expect(sql).not.toContain('parent_id IS NULL')
+    expect(sql).not.toMatch(/c\.\*|guest_email|firebase_uid|\bemail\b|password/)
+    expect(sql.split('FROM comments c')[0]).not.toContain('staff_user_id')
+    expect(sql).toContain("su.is_verified AND su.role IN ('writer', 'admin')")
+  })
+
+  it('lists every status when none is asked for, and an empty list as empty', async () => {
+    answers(0, [])
+    const result = await service.findForModeration(ModerationQuerySchema.parse({}))
+    expect(result).toEqual({ data: [], meta: { page: 1, limit: 20, total: 0, totalPages: 0, hasNext: false, hasPrev: false } })
+    const [[countSql, countParams], [sql, params]] = query.mock.calls as [string, unknown[]][]
+    expect(countSql).not.toContain('WHERE')
+    expect(countParams).toEqual([])
+    expect(sql).not.toContain('WHERE')
+    expect(sql).toContain('LIMIT $1 OFFSET $2')
+    expect(params).toEqual([20, 0])
+  })
+
+  it('accepts a known status, a page and a limit up to 100, and nothing else', () => {
+    for (const status of ['pending', 'approved', 'rejected', 'spam']) {
+      expect(ModerationQuerySchema.parse({ status })).toEqual({ status, page: 1, limit: 20 })
+    }
+    expect(ModerationQuerySchema.parse({ limit: '100', page: '3' })).toEqual({ page: 3, limit: 100 })
+    for (const bad of [{ status: 'published' }, { status: '' }, { limit: 101 }, { limit: 0 }, { page: 0 }, { page: 1.5 }, { articleId: id }]) {
+      expect(ModerationQuerySchema.safeParse(bad).success, JSON.stringify(bad)).toBe(false)
+    }
+  })
+})

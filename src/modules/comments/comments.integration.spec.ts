@@ -4,7 +4,14 @@ import { Client, Pool } from 'pg'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { PostgresClient } from '../database/postgres.module'
 import { CommentsService, READER_COMMENT_LIMIT } from './comments.service'
-import { CommentQuerySchema, ReaderCommentSchema } from './dto/comment.dto'
+import { ActivityService } from '../activity/activity.service'
+import { ActivityQuerySchema, ActivityResponseSchema } from '../activity/dto/activity.dto'
+import {
+  CommentQuerySchema,
+  ModerationCommentSchema,
+  ModerationQuerySchema,
+  ReaderCommentSchema,
+} from './dto/comment.dto'
 
 // Runs the real comment SQL against PostgreSQL 16. It needs a throwaway server:
 //   TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:55432/postgres
@@ -597,6 +604,208 @@ describe.skipIf(!adminUrl)('comments against PostgreSQL', () => {
       expect(first.data[0].content).toBe('c1')
       const second = await list(many, 2)
       expect(second.data.map(entry => entry.content)).toEqual(['c21'])
+    })
+  })
+
+  describe('the admin moderation list and the activity feed', () => {
+    const moderation = (input: Record<string, unknown> = {}) =>
+      service.findForModeration(ModerationQuerySchema.parse(input))
+    let activity: ActivityService
+    let admin: string
+    let spot: string
+    let ids: Record<string, string>
+
+    it('lists every comment and reply flat, newest first, each with its author kind, name and avatar', async () => {
+      await pool.query('DELETE FROM comments')
+      activity = new ActivityService(pool as unknown as PostgresClient)
+      admin = await user('admin')
+      await pool.query(
+        `UPDATE users SET display_name = 'Admin Name', avatar_url = 'https://img.example/admin.png' WHERE id = $1`,
+        [admin]
+      )
+      const plain = await reader('Plain Reader', null, 'https://img.example/plain.png')
+      const staffReader = await reader('Staff Reader', admin)
+      spot = await target('articles', 'published', author)
+      const draft = await target('articles', 'draft', author)
+
+      // Oldest first; `minutes` ago keeps the order certain.
+      const add = async (minutes: number, columns: string, values: unknown[], status = 'approved') => {
+        const names = ['content', 'status', 'created_at', ...columns.split(', ')]
+        const marks = values.map((_value, index) => `$${index + 4}`)
+        const [row] = await sql<{ id: string }>(
+          `INSERT INTO comments (${names.join(', ')})
+           VALUES ($1, $2, now() - make_interval(mins => $3), ${marks.join(', ')}) RETURNING id`,
+          [`m${minutes}`, status, minutes, ...values]
+        )
+        return row.id
+      }
+      const top = await add(9, 'reader_id, article_id', [plain, spot])
+      ids = {
+        top,
+        staffReply: await add(8, 'reader_id, article_id, parent_id', [staffReader, spot, top]),
+        guest: await add(7, 'guest_name, guest_email, project_id', ['Guest Name', 'private-guest@example.test', project], 'pending'),
+        accountReply: await add(6, 'user_id, article_id, parent_id', [admin, spot, top], 'rejected'),
+        onDraft: await add(5, 'user_id, article_id', [author, draft]),
+        guestSpam: await add(4, 'guest_name, guest_email, article_id', ['Spammer', 'spam@example.test', spot], 'spam'),
+        readerReply: await add(3, 'reader_id, article_id, parent_id', [plain, spot, top]),
+      }
+
+      const all = await moderation()
+      expect(all.data.map(row => row.id)).toEqual([
+        ids.readerReply,
+        ids.guestSpam,
+        ids.onDraft,
+        ids.accountReply,
+        ids.guest,
+        ids.staffReply,
+        ids.top,
+      ])
+      expect(all.meta).toEqual({ page: 1, limit: 20, total: 7, totalPages: 1, hasNext: false, hasPrev: false })
+      for (const row of all.data) expect(ModerationCommentSchema.parse(row)).toEqual(row)
+
+      const byId = Object.fromEntries(all.data.map(row => [row.id, row]))
+      expect(byId[ids.top]).toMatchObject({
+        status: 'approved',
+        parentId: null,
+        articleId: spot,
+        projectId: null,
+        author: { kind: 'reader', displayName: 'Plain Reader', avatarUrl: 'https://img.example/plain.png', isStaff: false },
+      })
+      expect(byId[ids.staffReply]).toMatchObject({
+        parentId: top,
+        author: { kind: 'reader', displayName: 'Staff Reader', avatarUrl: null, isStaff: true },
+      })
+      expect(byId[ids.guest]).toMatchObject({
+        status: 'pending',
+        articleId: null,
+        projectId: project,
+        author: { kind: 'guest', displayName: 'Guest Name', avatarUrl: null, isStaff: false },
+      })
+      expect(byId[ids.accountReply]).toMatchObject({
+        status: 'rejected',
+        parentId: top,
+        author: { kind: 'account', displayName: 'Admin Name', avatarUrl: 'https://img.example/admin.png', isStaff: true },
+      })
+      expect(byId[ids.onDraft].author).toMatchObject({ kind: 'account', isStaff: true })
+
+      const text = JSON.stringify(all)
+      for (const secret of [...SECRETS, admin, plain, staffReader]) expect(text, secret).not.toContain(secret)
+    })
+
+    it('filters by status and pages with a total that matches', async () => {
+      expect((await moderation({ status: 'approved' })).data.map(row => row.id)).toEqual([
+        ids.readerReply,
+        ids.onDraft,
+        ids.staffReply,
+        ids.top,
+      ])
+      expect((await moderation({ status: 'pending' })).data.map(row => row.id)).toEqual([ids.guest])
+      expect((await moderation({ status: 'rejected' })).data.map(row => row.id)).toEqual([ids.accountReply])
+      expect((await moderation({ status: 'spam' })).data.map(row => row.id)).toEqual([ids.guestSpam])
+
+      const second = await moderation({ status: 'approved', page: 2, limit: 3 })
+      expect(second.data.map(row => row.id)).toEqual([ids.top])
+      expect(second.meta).toEqual({ page: 2, limit: 3, total: 4, totalPages: 2, hasNext: false, hasPrev: true })
+    })
+
+    it('takes a rejected or spam reply off the public list and keeps it in the moderation list', async () => {
+      const shown = async () => (await list(spot)).data.flatMap(entry => [entry.id, ...(entry.replies ?? []).map(reply => reply.id)])
+      expect(await shown()).toEqual([ids.top, ids.staffReply, ids.readerReply])
+
+      await service.update(ids.readerReply, { status: 'rejected' }, admin, true)
+      await service.update(ids.staffReply, { status: 'spam' }, admin, true)
+      expect(await shown()).toEqual([ids.top])
+      expect((await moderation({ status: 'rejected' })).data.map(row => row.id)).toEqual([ids.readerReply, ids.accountReply])
+      expect((await moderation({ status: 'spam' })).data.map(row => row.id)).toEqual([ids.guestSpam, ids.staffReply])
+
+      // A non-admin's attempt changes nothing.
+      await expect(service.update(ids.top, { status: 'spam' }, author, false)).rejects.toMatchObject({ status: 403 })
+      expect((await stored(ids.top)).status).toBe('approved')
+
+      // The parent taken down: its approved reply is still there to moderate.
+      await service.update(ids.staffReply, { status: 'approved' }, admin, true)
+      await service.update(ids.top, { status: 'rejected' }, admin, true)
+      expect(await shown()).toEqual([])
+      expect((await moderation({ status: 'approved' })).data.map(row => row.id)).toEqual([ids.onDraft, ids.staffReply])
+      await service.update(ids.top, { status: 'approved' }, admin, true)
+      await service.update(ids.readerReply, { status: 'approved' }, admin, true)
+    })
+
+    it('shows reader, guest and account comments in the activity feed, with a total that matches the rows', async () => {
+      const feed = await activity.getActivityFeed(ActivityQuerySchema.parse({ type: 'comment_created', limit: 100 }))
+      // Every comment but the spam one, newest first.
+      expect(feed.data.map(entry => entry.id)).toEqual([
+        ids.readerReply,
+        ids.onDraft,
+        ids.accountReply,
+        ids.guest,
+        ids.staffReply,
+        ids.top,
+      ])
+      expect(feed.meta.total).toBe(feed.data.length)
+      for (const entry of feed.data) expect(() => ActivityResponseSchema.parse(entry)).not.toThrow()
+
+      const byId = Object.fromEntries(feed.data.map(entry => [entry.id, entry]))
+      expect(byId[ids.top]).toMatchObject({
+        message: 'Plain Reader commented on "Title"',
+        actor: { displayName: 'Plain Reader', avatarUrl: 'https://img.example/plain.png' },
+        target: { type: 'article', id: spot },
+      })
+      expect(byId[ids.guest]).toMatchObject({
+        actor: { id: ids.guest, displayName: 'Guest Name', avatarUrl: null },
+        target: { type: 'project', id: project },
+      })
+      expect(byId[ids.accountReply].actor).toEqual({
+        id: admin,
+        displayName: 'Admin Name',
+        avatarUrl: 'https://img.example/admin.png',
+      })
+
+      // The whole feed, read page by page, has as many rows as its total says.
+      let rows = 0
+      let pageNo = 1
+      let total = -1
+      for (;;) {
+        const part = await activity.getActivityFeed(ActivityQuerySchema.parse({ page: pageNo, limit: 100 }))
+        total = part.meta.total
+        rows += part.data.length
+        if (!part.meta.hasNext) break
+        pageNo += 1
+      }
+      expect(rows).toBe(total)
+      expect(JSON.stringify(feed)).not.toMatch(/@|guest_email|firebase|staff_user_id|password/)
+    })
+
+    it('shows them in the recent comments too, a guest by name without an avatar, and no email', async () => {
+      const recent = await activity.getRecentComments(50)
+      expect(recent.map(entry => entry.id)).toEqual([
+        ids.readerReply,
+        ids.guestSpam,
+        ids.onDraft,
+        ids.accountReply,
+        ids.guest,
+        ids.staffReply,
+        ids.top,
+      ])
+      const byId = Object.fromEntries(recent.map(entry => [entry.id as string, entry]))
+      expect(byId[ids.top]).toMatchObject({
+        status: 'approved',
+        user: { displayName: 'Plain Reader', avatarUrl: 'https://img.example/plain.png' },
+        targetTitle: 'Title',
+        targetType: 'article',
+      })
+      expect(byId[ids.guest]).toMatchObject({
+        status: 'pending',
+        user: { id: ids.guest, displayName: 'Guest Name', avatarUrl: null },
+        targetType: 'project',
+      })
+      expect(byId[ids.accountReply].user).toEqual({
+        id: admin,
+        displayName: 'Admin Name',
+        avatarUrl: 'https://img.example/admin.png',
+      })
+      for (const entry of recent) expect(Object.keys(entry.user).sort()).toEqual(['avatarUrl', 'displayName', 'id'])
+      expect(JSON.stringify(recent)).not.toMatch(/@|guest_email|firebase|staff_user_id|password/)
     })
   })
 })

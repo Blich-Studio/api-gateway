@@ -1,3 +1,10 @@
+import {
+  COMMENT_AUTHOR_AVATAR,
+  COMMENT_AUTHOR_IS_STAFF,
+  COMMENT_AUTHOR_JOINS,
+  COMMENT_AUTHOR_NAME,
+  commentAuthorKind,
+} from '../../common/content/comment-author'
 import { commentVisibility, contentVisibility } from '../../common/content/visibility'
 import {
   Inject,
@@ -18,7 +25,9 @@ import {
   ReaderCommentDto,
   UpdateCommentDto,
   CommentQueryDto,
+  ModerationQueryDto,
   type CommentResponse,
+  type ModerationCommentResponse,
   type PaginationMeta,
 } from './dto/comment.dto'
 
@@ -48,22 +57,35 @@ interface CommentRow {
   updated_at: Date
 }
 
-// The one select every comment read goes through, and with `toResponse` the one
-// place that decides what a response says about an author: a CMS account, a
-// reader, or a guest name. Note: columns are named one by one. `guest_email`,
-// `firebase_uid`, `staff_user_id` and every account column but the name and
-// avatar are never selected, so they cannot reach a response.
-// The staff answer is worked out at each read: a reader whose linked account is
-// verified and a writer or admin now, or such an account writing directly.
+// The one select every comment read goes through, and with `toResponse` and
+// `toModerationResponse` the one place that decides what a response says about
+// an author. The author rule itself is in `common/content/comment-author.ts`.
 const COMMENT_SELECT = `SELECT c.id, c.content, c.user_id, c.reader_id, c.article_id, c.project_id,
         c.parent_id, c.status, c.likes_count, c.created_at, c.updated_at,
-        COALESCE(c.guest_name, r.display_name, u.display_name, u.nickname, u.first_name, 'User') AS author_name,
-        COALESCE(r.avatar_url, u.avatar_url) AS author_avatar_url,
-        (su.id IS NOT NULL OR COALESCE(u.is_verified AND u.role IN ('writer', 'admin'), false)) AS author_is_staff
+        ${COMMENT_AUTHOR_NAME} AS author_name,
+        ${COMMENT_AUTHOR_AVATAR} AS author_avatar_url,
+        ${COMMENT_AUTHOR_IS_STAFF} AS author_is_staff
        FROM comments c
-       LEFT JOIN users u ON u.id = c.user_id
-       LEFT JOIN readers r ON r.id = c.reader_id
-       LEFT JOIN users su ON su.id = r.staff_user_id AND su.is_verified AND su.role IN ('writer', 'admin')`
+       ${COMMENT_AUTHOR_JOINS}`
+
+/** A row of the admin moderation list: the author's kind, and no author id. */
+function toModerationResponse(row: CommentRow): ModerationCommentResponse {
+  return {
+    id: row.id,
+    content: row.content,
+    status: row.status,
+    createdAt: row.created_at.toISOString(),
+    parentId: row.parent_id,
+    articleId: row.article_id,
+    projectId: row.project_id,
+    author: {
+      kind: commentAuthorKind(row),
+      displayName: row.author_name,
+      avatarUrl: row.author_avatar_url,
+      isStaff: row.author_is_staff,
+    },
+  }
+}
 
 function toResponse(row: CommentRow, isLiked: boolean): CommentResponse {
   return {
@@ -335,6 +357,46 @@ export class CommentsService {
 
     return {
       data: comments,
+      meta: {
+        page: query.page,
+        limit: query.limit,
+        total,
+        totalPages,
+        hasNext: query.page < totalPages,
+        hasPrev: query.page > 1,
+      },
+    }
+  }
+
+  /**
+   * The moderation list for admins: every comment and reply as one flat list,
+   * newest first, whatever its status and whatever the state of its article or
+   * project. The caller is a verified admin (the route's guard), so no
+   * visibility rule applies here.
+   */
+  async findForModeration(
+    query: ModerationQueryDto
+  ): Promise<{ data: ModerationCommentResponse[]; meta: PaginationMeta }> {
+    const where = query.status ? 'WHERE c.status = $1' : ''
+    const params: unknown[] = query.status ? [query.status] : []
+
+    const countResult = await this.db.query(
+      `SELECT COUNT(*) as total FROM comments c ${where}`,
+      params
+    )
+    const total = parseInt(countResult.rows[0].total as string, 10)
+
+    const result = await this.db.query(
+      `${COMMENT_SELECT}
+       ${where}
+       ORDER BY c.created_at DESC, c.id DESC
+       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, query.limit, (query.page - 1) * query.limit]
+    )
+
+    const totalPages = Math.ceil(total / query.limit)
+    return {
+      data: (result.rows as unknown as CommentRow[]).map(toModerationResponse),
       meta: {
         page: query.page,
         limit: query.limit,

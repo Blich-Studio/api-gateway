@@ -102,8 +102,8 @@ export class FakeCommentDb {
       ...comment,
       likes_count: 0,
       updated_at: comment.created_at,
-      author_name: comment.guest_name ?? reader?.display_name ?? 'User',
-      author_avatar_url: reader?.avatar_url ?? null,
+      author_name: comment.guest_name ?? reader?.display_name ?? user?.display_name ?? 'User',
+      author_avatar_url: reader?.avatar_url ?? user?.avatar_url ?? null,
       author_is_staff:
         (!!reader && this.isStaffAccount(reader.staff_user_id)) ||
         this.isStaffAccount(comment.user_id),
@@ -259,6 +259,16 @@ export class FakeCommentDb {
         return this.comments
           .filter(entry => entry.id === params[0] && this.visible(entry, params[1]))
           .map(entry => this.row(entry))
+      }
+      // The admin moderation list: flat, replies too, no visibility rule.
+      if (!sql.includes('c.parent_id IS NULL')) {
+        const filtered = sql.includes('WHERE c.status = $1')
+        const all = this.comments
+          .filter(entry => !filtered || entry.status === params[0])
+          .sort((a, b) => b.created_at.getTime() - a.created_at.getTime())
+        if (sql.includes('COUNT(*) as total')) return [{ total: String(all.length) }]
+        const [size, skip] = params.slice(filtered ? 1 : 0) as [number, number]
+        return all.slice(skip, skip + size).map(entry => this.row(entry))
       }
       let next = 0
       const articleId = sql.includes('c.article_id = $') ? params[next++] : undefined
