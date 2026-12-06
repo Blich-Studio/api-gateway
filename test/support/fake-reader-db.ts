@@ -15,6 +15,9 @@ export interface UserRecord {
   email: string
   is_verified: boolean
   role: 'reader' | 'writer' | 'admin'
+  /** Shown as the author of the account's own comments; never the email. */
+  display_name?: string
+  avatar_url?: string | null
 }
 
 interface SessionRecord {

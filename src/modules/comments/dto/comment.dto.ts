@@ -6,6 +6,8 @@ export const CommentUserSchema = z.object({
   id: z.string().uuid(),
   displayName: z.string(),
   avatarUrl: z.string().nullable(),
+  // Worked out at each read from the author's CMS account as it is now.
+  isStaff: z.boolean(),
 })
 
 // Base comment schema without replies (to avoid circular reference issues)
@@ -83,12 +85,57 @@ export const PaginationMetaSchema = z.object({
   hasPrev: z.boolean(),
 })
 
+// The admin moderation list: flat (replies are rows of their own, with
+// `parentId`), and the only response that says what kind of author wrote a
+// comment. Unknown query fields are refused.
+const CommentStatusSchema = z.enum(['pending', 'approved', 'rejected', 'spam'])
+export const ModerationQuerySchema = z.strictObject({
+  status: CommentStatusSchema.optional(),
+  page: z.coerce.number().int().positive().default(1),
+  limit: z.coerce.number().int().positive().max(100).default(20),
+})
+export class ModerationQueryDto extends createZodDto(ModerationQuerySchema) {}
+
+export const ModerationCommentSchema = z.strictObject({
+  id: z.string().uuid(),
+  content: z.string(),
+  status: CommentStatusSchema,
+  createdAt: z.string().datetime(),
+  parentId: z.string().uuid().nullable(),
+  articleId: z.string().uuid().nullable(),
+  projectId: z.string().uuid().nullable(),
+  // Name and avatar only: no id, no email, nothing of the staff link.
+  author: z.strictObject({
+    kind: z.enum(['account', 'reader', 'guest']),
+    displayName: z.string(),
+    avatarUrl: z.string().nullable(),
+    isStaff: z.boolean(),
+  }),
+})
+export class ModerationCommentDto extends createZodDto(ModerationCommentSchema) {}
+export type ModerationCommentResponse = z.infer<typeof ModerationCommentSchema>
+
 export type CommentResponse = z.infer<typeof CommentResponseSchema>
 export type PaginationMeta = z.infer<typeof PaginationMetaSchema>
 
-export const GuestCommentSchema = z.strictObject({
-  name: z.string().trim().min(1).max(100),
-  email: z.email().trim().max(254),
-  comment: z.string().trim().min(1).max(3000),
+// What a signed-in website reader may send. The author is never in the body: it
+// is the reader the token names. Unknown fields are refused.
+export const READER_COMMENT_MAX_LENGTH = 3000
+export const ReaderCommentSchema = z
+  .strictObject({
+    content: z.string().trim().min(1).max(READER_COMMENT_MAX_LENGTH),
+    articleId: z.string().uuid().optional(),
+    projectId: z.string().uuid().optional(),
+    parentId: z.string().uuid().optional(),
+  })
+  .refine(data => (data.articleId === undefined) !== (data.projectId === undefined), {
+    message: 'Either articleId or projectId must be provided, but not both',
+  })
+export class ReaderCommentDto extends createZodDto(ReaderCommentSchema) {}
+
+// What a reader may send to change their own comment: the text and nothing else.
+// A status, an author or any other field is refused, not ignored.
+export const ReaderCommentEditSchema = z.strictObject({
+  content: z.string().trim().min(1).max(READER_COMMENT_MAX_LENGTH),
 })
-export class GuestCommentDto extends createZodDto(GuestCommentSchema) {}
+export class ReaderCommentEditDto extends createZodDto(ReaderCommentEditSchema) {}

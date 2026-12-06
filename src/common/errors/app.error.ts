@@ -228,6 +228,39 @@ export class ReaderAuthRequiredError extends AppError {
 }
 
 /**
+ * Reader comment errors. Codes are a contract with the website, as above.
+ */
+export class CommentTargetNotFoundError extends AppError {
+  constructor(message = 'The article or project was not found') {
+    super('COMMENT_TARGET_NOT_FOUND', message, HttpStatus.NOT_FOUND)
+  }
+}
+
+export class CommentParentInvalidError extends AppError {
+  constructor(message = 'A reply must answer a published top-level comment on the same page') {
+    super('COMMENT_PARENT_INVALID', message, HttpStatus.BAD_REQUEST)
+  }
+}
+
+// One answer for a comment that does not exist, is not the reader's, or is not
+// approved: the gateway does not say which. An edit also gets it when the
+// article or project is no longer published; a delete does not.
+export class CommentNotFoundError extends AppError {
+  constructor(message = 'The comment was not found') {
+    super('COMMENT_NOT_FOUND', message, HttpStatus.NOT_FOUND)
+  }
+}
+
+export class ReaderCommentRateLimitedError extends AppError {
+  constructor(
+    public readonly retryAfterSeconds: number,
+    message = 'Too many comments in a short time'
+  ) {
+    super('READER_COMMENT_RATE_LIMITED', message, HttpStatus.TOO_MANY_REQUESTS)
+  }
+}
+
+/**
  * Service Errors
  */
 export class ServiceError extends AppError {

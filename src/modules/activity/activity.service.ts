@@ -1,4 +1,10 @@
 import { Inject, Injectable } from '@nestjs/common'
+import {
+  COMMENT_AUTHOR_AVATAR,
+  COMMENT_AUTHOR_ID,
+  COMMENT_AUTHOR_JOINS,
+  COMMENT_AUTHOR_NAME,
+} from '../../common/content/comment-author'
 import { POSTGRES_CLIENT, type PostgresClient } from '../database/postgres.module'
 import type {
   ActivityQuery,
@@ -36,14 +42,17 @@ export class ActivityService {
     // This uses UNION ALL to combine different activity types
     const activities: ActivityResponse[] = []
 
-    // Get recent comments
+    // Get recent comments: by CMS accounts, website readers and guests alike.
+    // Note: the author comes from the shared author rule, through left joins, so
+    // a comment without a CMS account is listed too and the count below (which
+    // has no join) matches the rows.
     const commentsQuery = `
       SELECT 
         c.id,
         'comment_created' as type,
-        c.user_id as actor_id,
-        u.nickname as actor_name,
-        u.avatar_url as actor_avatar,
+        ${COMMENT_AUTHOR_ID} as actor_id,
+        ${COMMENT_AUTHOR_NAME} as actor_name,
+        ${COMMENT_AUTHOR_AVATAR} as actor_avatar,
         CASE 
           WHEN c.article_id IS NOT NULL THEN 'article'
           WHEN c.project_id IS NOT NULL THEN 'project'
@@ -55,7 +64,7 @@ export class ActivityService {
         NULL as metadata,
         c.created_at
       FROM comments c
-      JOIN users u ON c.user_id = u.id
+      ${COMMENT_AUTHOR_JOINS}
       LEFT JOIN articles a ON c.article_id = a.id
       LEFT JOIN projects p ON c.project_id = p.id
       WHERE c.status != 'spam'
@@ -185,7 +194,8 @@ export class ActivityService {
   }
 
   /**
-   * Get recent comments for moderation
+   * Get recent comments for moderation: by accounts, readers and guests, each
+   * with a name and an avatar (a guest has none) and never an email.
    */
   async getRecentComments(limit = 10) {
     const query = `
@@ -194,9 +204,9 @@ export class ActivityService {
         c.content,
         c.status,
         c.created_at,
-        u.id as user_id,
-        u.nickname as user_name,
-        u.avatar_url as user_avatar,
+        ${COMMENT_AUTHOR_ID} as user_id,
+        ${COMMENT_AUTHOR_NAME} as user_name,
+        ${COMMENT_AUTHOR_AVATAR} as user_avatar,
         COALESCE(a.title, p.title) as target_title,
         CASE 
           WHEN c.article_id IS NOT NULL THEN 'article'
@@ -204,7 +214,7 @@ export class ActivityService {
           ELSE NULL
         END as target_type
       FROM comments c
-      JOIN users u ON c.user_id = u.id
+      ${COMMENT_AUTHOR_JOINS}
       LEFT JOIN articles a ON c.article_id = a.id
       LEFT JOIN projects p ON c.project_id = p.id
       ORDER BY c.created_at DESC
